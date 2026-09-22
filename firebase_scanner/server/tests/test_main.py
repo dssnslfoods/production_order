@@ -301,6 +301,46 @@ class TestOrders:
                                headers={"Authorization": "Bearer test"})
         assert resp.status_code == 400
 
+    def _move(self, client, orders, body, perms=("move_status",), role="approver"):
+        async def fake_verify(auth_header=""):
+            return _mock_user(role=role)
+        with patch("auth.verify_token", new=fake_verify), \
+             patch("main.store") as mock_store:
+            mock_store.get_permissions.return_value = {role: list(perms)}
+            mock_store.get_order.side_effect = lambda oid: orders.get(oid)
+            resp = client.post("/api/orders/move-status", json=body,
+                               headers={"Authorization": "Bearer test"})
+        return resp, mock_store
+
+    def test_move_status_moves_pre_approval_orders_only(self, client):
+        orders = {
+            "a": {"id": "a", "factory_id": "f1", "order_no": "A", "status": "pending_approval"},
+            "b": {"id": "b", "factory_id": "f1", "order_no": "B", "status": "approved"},
+            "c": {"id": "c", "factory_id": "f2", "order_no": "C", "status": "pending_approval"},
+            "d": {"id": "d", "factory_id": "f1", "order_no": "D", "status": "pending_review"},
+        }
+        resp, store = self._move(client, orders, {"ids": ["a", "b", "c", "d", "zz"],
+                                                  "status": "pending_review", "reason": "ผิด workflow"})
+        assert resp.status_code == 200
+        assert resp.json() == {"moved": 1, "skipped": 4}
+        store.move_order_status.assert_called_once_with("a", "pending_review",
+                                                        "test@test.com", "ผิด workflow")
+        assert store.log_activity.call_args[0][0] == "move_status"
+
+    def test_move_status_requires_reason(self, client):
+        resp, store = self._move(client, {}, {"ids": ["a"], "status": "pending_review", "reason": " "})
+        assert resp.status_code == 400
+        store.move_order_status.assert_not_called()
+
+    def test_move_status_rejects_approved_target(self, client):
+        resp, _ = self._move(client, {}, {"ids": ["a"], "status": "approved", "reason": "x"})
+        assert resp.status_code == 400
+
+    def test_move_status_requires_permission(self, client):
+        resp, _ = self._move(client, {}, {"ids": ["a"], "status": "pending_review", "reason": "x"},
+                             perms=(), role="reviewer")
+        assert resp.status_code == 403
+
     def _as(self, role, factory_id="f1"):
         async def fake_verify(authorization: str = ""):
             return {"uid": "u", "email": f"{role}@test.com", "role": role,

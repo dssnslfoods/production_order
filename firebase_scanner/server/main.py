@@ -859,6 +859,51 @@ def order_return_to_review(order_id: str, body: ReturnToReviewIn,
     return result
 
 
+# Stages an order may be moved between by hand. Approved/exported orders are
+# out of reach: approval drops the source images and SAP may already have them.
+MOVABLE_STATUSES = ("draft", "pending_review", "returned_to_review", "pending_approval")
+STATUS_NAMES = {"draft": "ร่าง", "pending_review": "รอตรวจสอบ",
+                "returned_to_review": "ตีกลับ — รอแก้ไข", "pending_approval": "รออนุมัติ"}
+
+
+class MoveStatusIn(BaseModel):
+    ids: List[str]
+    status: str
+    reason: str
+
+
+@app.post("/api/orders/move-status")
+def orders_move_status(body: MoveStatusIn, user=Depends(_require_perm("move_status"))):
+    reason = (body.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="ต้องระบุเหตุผลในการย้ายขั้นตอน")
+    if body.status not in MOVABLE_STATUSES:
+        raise HTTPException(status_code=400, detail="ขั้นตอนปลายทางไม่ถูกต้อง")
+    if not body.ids or len(body.ids) > 2000:
+        raise HTTPException(status_code=400, detail="ต้องเลือก 1–2000 รายการ")
+    fid = _fid(user)
+
+    def move_one(oid):
+        o = store.get_order(oid)
+        if (not o or (fid and o.get("factory_id") != fid)
+                or o.get("status") not in MOVABLE_STATUSES or o.get("status") == body.status):
+            return False
+        store.move_order_status(oid, body.status, user["email"], reason)
+        store.log_activity("move_status", user["email"], user["role"],
+                           f"ย้ายขั้นตอน Order {o.get('order_no') or '-'}: "
+                           f"{STATUS_NAMES[o['status']]} → {STATUS_NAMES[body.status]}: {reason}",
+                           oid, factory_id=o.get("factory_id") or fid)
+        return True
+
+    # Hundreds of orders one round-trip at a time would outlast the request.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(move_one, dict.fromkeys(body.ids)))
+    moved = sum(results)
+    skipped = len(results) - moved
+    analytics.invalidate_cache()
+    return {"moved": moved, "skipped": skipped}
+
+
 class OrderIn(BaseModel):
     order_no: Optional[str] = None
     document_date: Optional[str] = None

@@ -22,12 +22,12 @@ DEFAULT_PERMISSIONS = {
     "super_admin": ["dashboard", "scan", "orders", "ask", "forecast", "health",
                     "users", "activity", "settings", "approve", "delete",
                     "export", "factories", "confirm_review", "return_to_review",
-                    "edit_order"],
+                    "edit_order", "move_status"],
     "admin": ["dashboard", "scan", "orders", "ask", "forecast", "health",
               "users", "activity", "settings", "approve", "delete", "export",
-              "confirm_review", "return_to_review", "edit_order"],
+              "confirm_review", "return_to_review", "edit_order", "move_status"],
     "approver": ["dashboard", "scan", "orders", "ask", "forecast", "health",
-                 "activity", "approve", "return_to_review", "export"],
+                 "activity", "approve", "return_to_review", "move_status", "export"],
     "reviewer": ["dashboard", "scan", "orders", "ask", "forecast", "health",
                  "activity", "confirm_review", "edit_order", "export"],
     "staff": ["dashboard", "scan", "orders", "ask", "forecast", "health",
@@ -37,9 +37,10 @@ DEFAULT_PERMISSIONS = {
 # Bump when a release adds permissions.  Roles saved before that release have
 # no opinion about the new keys, so they are granted the default rather than
 # silently losing a page that used to be open to everyone.
-PERM_VERSION = 4
+PERM_VERSION = 5
 _NEW_BY_VERSION = {2: ["ask", "forecast", "health"], 3: ["factories"],
-                   4: ["confirm_review", "return_to_review", "edit_order"]}
+                   4: ["confirm_review", "return_to_review", "edit_order"],
+                   5: ["move_status"]}
 
 # Users and saved permission tables written before the approver rename still
 # say "supervisor"; they are read as approver so nobody is locked out before
@@ -647,6 +648,17 @@ def return_order_to_review(order_id, user_email, reason):
         "returned_at": firestore.SERVER_TIMESTAMP,
     })
     return get_order(order_id)
+
+
+def move_order_status(order_id, status, user_email, reason):
+    """Put an order at any pre-approval stage by hand (e.g. undoing a wrong bulk move)."""
+    ref = db().collection(ORDERS).document(order_id)
+    ref.update({
+        "status": status,
+        "move_reason": reason,
+        "moved_by": user_email,
+        "moved_at": firestore.SERVER_TIMESTAMP,
+    })
 
 
 def submit_for_review(order_id, user_email):

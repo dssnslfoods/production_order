@@ -1306,7 +1306,18 @@
           <div id="batchBar" class="batch-bar hidden">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:var(--muted)"><input type="checkbox" id="selectAll" onchange="toggleSelectAll(this.checked)"> เลือกทั้งหมด</label>
             <span id="selectedCount" style="font-size:13px;font-weight:600;color:var(--indigo)"></span>
-            <button class="ghost sm" style="color:var(--red);border-color:rgba(239,68,68,.3)" onclick="deleteSelected()">ลบที่เลือก</button>
+            <button class="ghost sm hidden" id="selectAllFilteredBtn" onclick="selectAllFiltered()" style="width:auto"></button>
+            <span id="moveStatusBox" class="hidden" style="display:flex;align-items:center;gap:6px;margin-left:auto">
+              <select id="moveTarget" style="width:auto;padding:6px 10px;font-size:13px" title="ขั้นตอนปลายทาง">
+                <option value="">ย้ายไปขั้นตอน…</option>
+                <option value="draft">ร่าง</option>
+                <option value="pending_review">รอตรวจสอบ</option>
+                <option value="returned_to_review">ตีกลับ — รอแก้ไข</option>
+                <option value="pending_approval">รออนุมัติ</option>
+              </select>
+              <button class="ghost sm" onclick="moveSelected()" style="width:auto">ย้ายที่เลือก</button>
+            </span>
+            <button class="ghost sm hidden" id="deleteSelectedBtn" style="color:var(--red);border-color:rgba(239,68,68,.3)" onclick="deleteSelected()">ลบที่เลือก</button>
           </div>
           <div id="ordersList" class="list"><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
           <div id="paginationBar" class="paging"></div>
@@ -3484,7 +3495,7 @@ function renderOrderRow(o){
       ? '<span class="pill" style="font-size:10px;padding:2px 7px;background:rgba(245,158,11,.14);color:#b45309" title="อนุมัติแล้วแต่ยังไม่เคยอยู่ในไฟล์ Export">รอส่ง SAP</span>'
       : '';
   const borderClr = approved ? 'var(--emerald)' : returned ? 'var(--red)' : isDraft ? 'var(--indigo)' : 'var(--amber)';
-  const chk = hasPerm("delete") ? `<input type="checkbox" class="o-check" data-oid="${o.id}" data-label="${po.replace(/"/g,'')}" onchange="updateBatchBar()">` : '';
+  const chk = canBatch() ? `<input type="checkbox" class="o-check" data-oid="${o.id}" data-label="${po.replace(/"/g,'')}" onchange="updateBatchBar()">` : '';
   return `<div class="order orow" style="border-left-color:${borderClr}">${chk}<div class="obody"><b>${po} ${statusBadge} ${reviewBadge} ${pageBadge} ${sapBadge} <span class="muted" style="font-weight:400">${dt?' · '+dt:''} ${o.product_name?' · '+o.product_name:''}</span></b>
     <div class="meta">${fmtTs(o.scanned_at)}
     · ${(o.lines||[]).length} รายการ${planTag}${o.approved_by?' · อนุมัติโดย '+o.approved_by:''}</div>
@@ -3532,25 +3543,70 @@ function renderPage(){
   // batch bar
   const bar = $("batchBar");
   if(bar){
-    bar.classList.toggle("hidden", !hasPerm("delete") || !pageItems.length);
+    bar.classList.toggle("hidden", !canBatch() || !pageItems.length);
+    $("deleteSelectedBtn").classList.toggle("hidden", !hasPerm("delete"));
+    $("moveStatusBox").classList.toggle("hidden", !hasPerm("move_status"));
     $("selectAll").checked = false;
+    allFilteredSelected = false;
     updateBatchBar();
   }
 }
+function canBatch(){ return hasPerm("delete") || hasPerm("move_status"); }
+// Ticking "เลือกทั้งหมด" covers only the visible page; this flag extends the
+// selection to every order the current filter matched, across all pages.
+let allFilteredSelected = false;
 window.toggleSelectAll = (checked) => {
   document.querySelectorAll('#ordersList .o-check').forEach(cb => cb.checked = checked);
+  allFilteredSelected = false;
+  updateBatchBar();
+};
+window.selectAllFiltered = () => {
+  document.querySelectorAll('#ordersList .o-check').forEach(cb => cb.checked = true);
+  allFilteredSelected = true;
   updateBatchBar();
 };
 window.updateBatchBar = () => {
   const all = document.querySelectorAll('#ordersList .o-check');
   const checked = document.querySelectorAll('#ordersList .o-check:checked');
-  $("selectedCount").textContent = checked.length ? `เลือก ${checked.length} รายการ` : '';
-  $("selectAll").checked = all.length > 0 && checked.length === all.length;
+  if(checked.length < all.length) allFilteredSelected = false;
+  const pageAll = all.length > 0 && checked.length === all.length;
+  $("selectAll").checked = pageAll;
+  $("selectedCount").textContent = allFilteredSelected ? `เลือกทั้งหมด ${filteredOrders.length} รายการ (ทุกหน้า)`
+    : checked.length ? `เลือก ${checked.length} รายการ` : '';
+  const more = pageAll && !allFilteredSelected && filteredOrders.length > all.length;
+  const btn = $("selectAllFilteredBtn");
+  btn.classList.toggle("hidden", !more);
+  if(more) btn.textContent = `เลือกทั้งหมด ${filteredOrders.length} รายการที่กรองอยู่`;
+};
+function selectedOrders(){
+  if(allFilteredSelected)
+    return filteredOrders.map(o => ({ id: o.id, label: o.order_no || '' }));
+  return Array.from(document.querySelectorAll('#ordersList .o-check:checked'))
+    .map(cb => ({ id: cb.dataset.oid, label: cb.dataset.label }));
+}
+window.moveSelected = async () => {
+  const ids = selectedOrders();
+  if(!ids.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
+  const sel = $("moveTarget");
+  if(!sel.value){ toast("เลือกขั้นตอนปลายทางก่อน"); return; }
+  const target = sel.options[sel.selectedIndex].text;
+  const reason = (prompt(`ย้าย ${ids.length} รายการไปขั้นตอน "${target}"\nเหตุผล (จำเป็นต้องระบุ):`) || "").trim();
+  if(!reason){ toast("ต้องระบุเหตุผลในการย้ายขั้นตอน"); return; }
+  toast(`กำลังย้าย ${ids.length} รายการ…`);
+  try{
+    const r = await api("/orders/move-status", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ids: ids.map(i => i.id), status: sel.value, reason})});
+    const j = await r.json().catch(()=>({}));
+    if(r.ok){
+      toast(`ย้ายไป "${target}" สำเร็จ ${j.moved} รายการ` + (j.skipped ? ` · ข้าม ${j.skipped} (อนุมัติแล้ว/อยู่ขั้นนั้นอยู่แล้ว)` : ''));
+      sel.value = "";
+      loadOrders(); loadReport();
+    } else toast("ย้ายไม่สำเร็จ: "+(j.detail||""));
+  }catch(e){ toast("เชื่อมต่อไม่สำเร็จ"); }
 };
 window.deleteSelected = async () => {
-  const checked = document.querySelectorAll('#ordersList .o-check:checked');
-  if(!checked.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
-  const ids = Array.from(checked).map(cb => ({ id: cb.dataset.oid, label: cb.dataset.label }));
+  const ids = selectedOrders();
+  if(!ids.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
   if(!confirm(`ลบ ${ids.length} รายการที่เลือก?\nการลบไม่สามารถย้อนกลับได้`)) return;
   let ok = 0, fail = 0;
   for(const item of ids){
@@ -5479,6 +5535,7 @@ const PERM_ITEMS = [
   {key:"confirm_review",   label:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", group:"สิทธิ์การดำเนินการ"},
   {key:"approve",          label:"อนุมัติ record", group:"สิทธิ์การดำเนินการ"},
   {key:"return_to_review", label:"ตีกลับให้ตรวจสอบใหม่", group:"สิทธิ์การดำเนินการ"},
+  {key:"move_status",      label:"ย้ายขั้นตอน workflow (หลายรายการ)", group:"สิทธิ์การดำเนินการ"},
   {key:"edit_order",       label:"แก้ไขฉบับร่าง / ส่งตรวจสอบ", group:"สิทธิ์การดำเนินการ"},
   {key:"delete",           label:"ลบ record", group:"สิทธิ์การดำเนินการ"},
 ];
@@ -5560,7 +5617,7 @@ window.savePermissions = async () => {
 // ---- activity log ----
 const ACTION_LABELS = {
   scan:"สแกน", upload_queue:"อัปโหลด", approve:"อนุมัติ",
-  submit_review:"ส่งตรวจสอบ", confirm_review:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", return_to_review:"ตีกลับ",
+  submit_review:"ส่งตรวจสอบ", confirm_review:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", return_to_review:"ตีกลับ", move_status:"ย้ายขั้นตอน",
   edit_order:"แก้ไข", delete_order:"ลบ", create_user:"สร้างผู้ใช้",
   change_role:"เปลี่ยน Role", delete_user:"ลบผู้ใช้", reset_password:"รีเซ็ตรหัสผ่าน",
 };

@@ -456,13 +456,24 @@ class TestLegacySupervisorRole:
     def test_saved_supervisor_permissions_carry_over_to_approver(self):
         saved = {"role_permissions": {"super_admin": ["users"], "admin": ["users"],
                                       "supervisor": ["orders", "approve"], "staff": []},
-                 "perm_version": 4}
+                 "perm_version": store.PERM_VERSION}
         with patch.object(store, "get_settings", return_value=saved), \
              patch.object(store, "db"):
             perms = store.get_permissions()
         assert "supervisor" not in perms
         assert perms["approver"] == ["orders", "approve"]
         assert "confirm_review" in perms["reviewer"]
+
+    def test_v4_permissions_grant_move_status_to_approver(self):
+        saved = {"role_permissions": {"super_admin": ["users"], "admin": ["users"],
+                                      "approver": ["orders", "approve"],
+                                      "reviewer": ["orders"], "staff": []},
+                 "perm_version": 4}
+        with patch.object(store, "get_settings", return_value=saved), \
+             patch.object(store, "db"):
+            perms = store.get_permissions()
+        assert "move_status" in perms["approver"]
+        assert "move_status" not in perms["reviewer"]
 
 
 class TestListOrdersStatusFilter:
