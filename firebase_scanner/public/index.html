@@ -1522,7 +1522,7 @@
               </label>
             </div>
 
-            <div id="exportPreview" class="hint" style="margin-top:14px">กำลังนับรายการที่ตรงกับตัวกรอง…</div>
+            <div id="exportPreview" class="hint" style="margin-top:14px"></div>
 
             <div style="margin-top:12px;display:flex;gap:12px;align-items:center">
               <button class="btn" style="max-width:240px" onclick="exportExcel()">
@@ -5302,14 +5302,13 @@ window.refreshExportPreview = debounce(async () => {
   if(onlyNew) p.set("only_new", "true");
   const ef = $("expFactory");
   if(ef && ef.value) p.set("export_factory", ef.value);
-  box.textContent = "กำลังนับรายการที่ตรงกับตัวกรอง…";
   try{
     const r = await api("/export/preview?"+p.toString());
     const j = await r.json();
     if(!r.ok){ box.textContent = j.detail || "นับรายการไม่สำเร็จ"; return; }
     box.innerHTML = j.orders
-      ? `ตัวกรองนี้จะได้ <b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถวในไฟล์ Excel (1 แถว = วัตถุดิบ 1 รายการ)`
-      : "ไม่มีใบที่ตรงกับตัวกรองนี้ — ลองขยายช่วงวันที่หรือเปลี่ยนสถานะ";
+      ? `<b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถว`
+      : "ไม่มีใบที่ตรงกับตัวกรอง";
   }catch(e){ box.textContent = ""; }
 }, 250);
 window.bindExportPreview = () => {
