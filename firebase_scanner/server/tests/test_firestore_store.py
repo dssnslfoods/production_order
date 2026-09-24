@@ -476,6 +476,36 @@ class TestLegacySupervisorRole:
         assert "move_status" not in perms["reviewer"]
 
 
+class TestOrdersForExport:
+    @staticmethod
+    def _doc(i, status):
+        d = MagicMock()
+        d.id = f"o{i}"
+        d.to_dict.return_value = {"status": status, "scanned_at": None}
+        return d
+
+    def test_streams_every_match_with_no_page_cap(self):
+        docs = [self._doc(i, "approved") for i in range(2500)]
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.stream.return_value = iter(docs)
+            out = store.orders_for_export(factory_id="f1", status="approved")
+        assert len(out) == 2500
+        q.limit.assert_not_called()
+        assert ("status", "==", "approved") in [c.args for c in q.where.call_args_list]
+
+    def test_status_all_is_not_pushed_into_the_query(self):
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.stream.return_value = iter([])
+            store.orders_for_export(factory_id="f1", status="all")
+        assert [c.args for c in q.where.call_args_list] == [("factory_id", "==", "f1")]
+
+
 class TestListOrdersStatusFilter:
     @staticmethod
     def _doc(i, status):

@@ -579,6 +579,30 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
     return out, next_cursor
 
 
+def orders_for_export(factory_id=None, status=None):
+    """Every order matching the filter, not just a page of them.
+
+    The export used to take the newest 2000 orders and filter those in Python,
+    so a factory past that many could never export its oldest ones.  Firestore
+    does the status filter here and the whole result is streamed.
+    """
+    q = db().collection(ORDERS)
+    if factory_id:
+        q = q.where("factory_id", "==", factory_id)
+    if status and status != "all":
+        q = q.where("status", "==", status)
+    out = []
+    for d in q.stream():
+        row = d.to_dict() or {}
+        row["id"] = d.id
+        ts = row.get("scanned_at")
+        row["scanned_at"] = ts.isoformat() if hasattr(ts, "isoformat") else None
+        out.append(row)
+    # Newest first, like the order list; orders with no scan time go last.
+    out.sort(key=lambda o: o.get("scanned_at") or "", reverse=True)
+    return out
+
+
 def get_order(order_id):
     d = db().collection(ORDERS).document(order_id).get()
     if not d.exists:

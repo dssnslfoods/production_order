@@ -434,13 +434,13 @@ class TestExport:
     def test_export_filters_by_status(self, client):
         with patch("main.store") as mock_store, \
              patch("main.excel_export") as mock_excel:
-            mock_store.list_orders.return_value = (
-                [{"order_no": "A", "status": "approved", "lines": []},
-                 {"order_no": "B", "status": "pending_approval", "lines": []}], None
-            )
+            # The status filter now runs in Firestore, not in the endpoint.
+            mock_store.orders_for_export.return_value = [
+                {"order_no": "A", "status": "approved", "lines": []}]
             mock_excel.build_workbook.return_value = b"data"
             resp = client.get("/api/export?status=approved",
                               headers={"Authorization": "Bearer test"})
+        assert mock_store.orders_for_export.call_args.kwargs["status"] == "approved"
         call_args = mock_excel.build_workbook.call_args[0][0]
         assert len(call_args) == 1
         assert call_args[0]["order_no"] == "A"
@@ -448,12 +448,11 @@ class TestExport:
     def test_export_date_filter(self, client):
         with patch("main.store") as mock_store, \
              patch("main.excel_export") as mock_excel:
-            mock_store.list_orders.return_value = (
-                [{"order_no": "A", "status": "approved",
-                  "document_date": "2026-07-01", "lines": []},
-                 {"order_no": "B", "status": "approved",
-                  "document_date": "2026-06-15", "lines": []}], None
-            )
+            mock_store.orders_for_export.return_value = [
+                {"order_no": "A", "status": "approved",
+                 "document_date": "2026-07-01", "lines": []},
+                {"order_no": "B", "status": "approved",
+                 "document_date": "2026-06-15", "lines": []}]
             mock_excel.build_workbook.return_value = b"data"
             resp = client.get("/api/export?from_date=2026-07-01&status=approved",
                               headers={"Authorization": "Bearer test"})
@@ -865,7 +864,8 @@ class TestExportTracking:
                 _order_row("c", status="draft")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch1"
             r = client.get("/api/export?status=all")
@@ -877,7 +877,8 @@ class TestExportTracking:
         rows = [_order_row("mine"), dict(_order_row("theirs"), approved_by="left@test.com")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch4"
             client.get("/api/export?only_new=true")
@@ -918,7 +919,8 @@ class TestExportTracking:
         try:
             with patch("main.store") as st, patch("main.excel_export") as xl, \
                  patch("main.analytics"):
-                st.list_orders.return_value = ([_order_row("a"), _order_row("b", status="draft")], None)
+                st.orders_for_export.return_value = [_order_row("a")]
+                st.get_settings.return_value = {"sap_export_role": "approver"}
                 xl.build_workbook.return_value = b"xlsx"
                 r = TestClient(app).get("/api/export?status=approved")
                 assert r.status_code == 200
@@ -931,7 +933,8 @@ class TestExportTracking:
         rows = [_order_row("a", exported=True), _order_row("b")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch2"
             client.get("/api/export?only_new=true")
@@ -948,7 +951,8 @@ class TestExportTracking:
     def test_mark_false_downloads_without_marking(self, client):
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = ([_order_row("a")], None)
+            st.orders_for_export.return_value = [_order_row("a")]
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             r = client.get("/api/export?mark=false")
             assert r.status_code == 200
@@ -957,7 +961,8 @@ class TestExportTracking:
     def test_export_is_logged(self, client):
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = ([_order_row("a")], None)
+            st.orders_for_export.return_value = [_order_row("a")]
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch3"
             client.get("/api/export")

@@ -973,13 +973,8 @@ def export_batch_undo(batch_id: str, user=Depends(admin_only)):
     return {"cleared": cleared}
 
 
-@app.get("/api/export")
-def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
-          field: str = "document_date", status: str = "approved",
-          only_new: bool = False, mark: bool = True,
-          export_factory: Optional[str] = None,
-          user=Depends(auth.verify_token)):
-    from urllib.parse import quote
+def _export_selection(from_date, to_date, field, status, only_new, export_factory, user):
+    """The orders an export would contain, for both the file and its preview."""
     # A reviewer's export must not carry orders nobody has approved yet.
     if user["role"] == "reviewer" and status != "approved":
         raise HTTPException(status_code=403,
@@ -988,9 +983,7 @@ def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
         fid = export_factory
     else:
         fid = _fid(user)
-    data, _ = store.list_orders(limit=2000, factory_id=fid)
-    if status and status != "all":
-        data = [o for o in data if o.get("status") == status]
+    data = store.orders_for_export(factory_id=fid, status=status)
     if only_new:
         data = [o for o in data if not o.get("exported_at")]
     if field not in ("document_date", "scanned_at"):
@@ -998,6 +991,7 @@ def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
     if from_date or to_date:
         from datetime import datetime, timezone, timedelta
         _bkk = timezone(timedelta(hours=7))
+
         def datekey(o):
             v = o.get(field) or ""
             if not v:
@@ -1006,12 +1000,36 @@ def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
                 try:
                     dt = datetime.fromisoformat(v)
                     return dt.astimezone(_bkk).strftime("%Y-%m-%d")
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
             return v[:10]
         data = [o for o in data if datekey(o)
                 and (not from_date or datekey(o) >= from_date)
                 and (not to_date or datekey(o) <= to_date)]
+    return data, fid
+
+
+@app.get("/api/export/preview")
+def export_preview(from_date: Optional[str] = None, to_date: Optional[str] = None,
+                   field: str = "document_date", status: str = "approved",
+                   only_new: bool = False, export_factory: Optional[str] = None,
+                   user=Depends(auth.verify_token)):
+    """How many orders (and Excel rows) the current filter would export."""
+    data, _ = _export_selection(from_date, to_date, field, status, only_new,
+                                export_factory, user)
+    return {"orders": len(data),
+            "rows": sum(len(o.get("lines") or []) or 1 for o in data)}
+
+
+@app.get("/api/export")
+def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
+          field: str = "document_date", status: str = "approved",
+          only_new: bool = False, mark: bool = True,
+          export_factory: Optional[str] = None,
+          user=Depends(auth.verify_token)):
+    from urllib.parse import quote
+    data, fid = _export_selection(from_date, to_date, field, status, only_new,
+                                  export_factory, user)
     if not data:
         raise HTTPException(404, "ไม่พบรายการที่ตรงกับเงื่อนไข — ไม่มีอะไรให้ Export")
     xlsx = excel_export.build_workbook(data)

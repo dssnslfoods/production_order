@@ -1522,7 +1522,9 @@
               </label>
             </div>
 
-            <div style="margin-top:24px;display:flex;gap:12px;align-items:center">
+            <div id="exportPreview" class="hint" style="margin-top:14px">กำลังนับรายการที่ตรงกับตัวกรอง…</div>
+
+            <div style="margin-top:12px;display:flex;gap:12px;align-items:center">
               <button class="btn" style="max-width:240px" onclick="exportExcel()">
                 <span style="display:inline-flex;align-items:center;gap:8px"><svg style="width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Export เป็น Excel</span>
               </button>
@@ -2989,7 +2991,7 @@ window.showPage = (page) => {
   if(page==='ask') loadSuggestions();
   if(page==='forecast') loadForecast();
   if(page==='health') loadHealth();
-  if(page==='export'){ loadExportStatus(); loadExportBatches(); }
+  if(page==='export'){ loadExportStatus(); loadExportBatches(); bindExportPreview(); }
   if(page==='settings' && (currentRole === 'admin' || currentRole === 'super_admin')) loadFlushPreview();
 };
 
@@ -5224,7 +5226,7 @@ window.loadExportStatus = async () => {
                <div class="hero-sub">อนุมัติแล้วแต่ยังไม่เคยอยู่ในไฟล์ Export
                  ${j.oldest_pending ? ` · ค้างมาตั้งแต่ ${esc(j.oldest_pending)}` : ""}</div>
              </div>
-             <button class="btn sm" style="flex:none;width:auto" onclick="exportExcel(true)">Export เฉพาะที่ยังไม่ได้ส่ง</button>
+             <button class="btn sm" style="flex:none;width:auto" onclick="exportExcel(true)" title="เอาทุกใบที่ยังไม่ส่ง SAP โดยไม่สนใจช่วงวันที่ที่กรอกไว้ด้านล่าง">Export ทั้ง ${fmt(waiting)} ใบ (ไม่สนใจวันที่)</button>
            </div>
          </div>`
       : `<div class="viz" style="border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.06);margin:0">
@@ -5285,6 +5287,38 @@ window.undoExport = async (id, count) => {
   }catch(e){ toast("ยกเลิกไม่สำเร็จ"); }
 };
 
+// The count is what tells the user the filters really bit — without it a file
+// of 1,260 rows and one of 4,759 look equally like "everything".
+window.refreshExportPreview = debounce(async () => {
+  const box = $("exportPreview");
+  if(!box) return;
+  const p = new URLSearchParams();
+  if($("expFrom").value) p.set("from_date", $("expFrom").value);
+  if($("expTo").value) p.set("to_date", $("expTo").value);
+  p.set("field", $("expField").value);
+  const onlyNew = $("expOnlyNew")?.checked;
+  const st = onlyNew ? "approved" : $("expStatus").value;
+  if(st !== "all") p.set("status", st);
+  if(onlyNew) p.set("only_new", "true");
+  const ef = $("expFactory");
+  if(ef && ef.value) p.set("export_factory", ef.value);
+  box.textContent = "กำลังนับรายการที่ตรงกับตัวกรอง…";
+  try{
+    const r = await api("/export/preview?"+p.toString());
+    const j = await r.json();
+    if(!r.ok){ box.textContent = j.detail || "นับรายการไม่สำเร็จ"; return; }
+    box.innerHTML = j.orders
+      ? `ตัวกรองนี้จะได้ <b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถวในไฟล์ Excel (1 แถว = วัตถุดิบ 1 รายการ)`
+      : "ไม่มีใบที่ตรงกับตัวกรองนี้ — ลองขยายช่วงวันที่หรือเปลี่ยนสถานะ";
+  }catch(e){ box.textContent = ""; }
+}, 250);
+window.bindExportPreview = () => {
+  ["expFrom","expTo","expField","expStatus","expOnlyNew","expFactory"].forEach(id => {
+    const el = $(id);
+    if(el && !el._prevBound){ el._prevBound = true; el.addEventListener("change", () => refreshExportPreview()); }
+  });
+  refreshExportPreview();
+};
 window.exportExcel = async (onlyNew) => {
   const p = new URLSearchParams();
   // The banner button takes every order still waiting for SAP, whatever its
@@ -5292,6 +5326,8 @@ window.exportExcel = async (onlyNew) => {
   // dropping the range there exported orders from outside the dates picked.
   const allPending = onlyNew === true;
   const useOnlyNew = allPending || $("expOnlyNew")?.checked;
+  if(allPending && ($("expFrom").value || $("expTo").value)
+     && !confirm("ปุ่มนี้จะเอาทุกใบที่ยังไม่ส่ง SAP โดยไม่สนใจช่วงวันที่ที่กรอกไว้\n\nถ้าต้องการเฉพาะช่วงวันที่นั้น ให้กดปุ่ม \"Export เป็น Excel\" ด้านล่างฟอร์มแทน\n\nต้องการ Export ทุกใบที่ยังไม่ส่งหรือไม่?")) return;
   if(!allPending){
     if($("expFrom").value) p.set("from_date", $("expFrom").value);
     if($("expTo").value) p.set("to_date", $("expTo").value);
@@ -5325,7 +5361,7 @@ window.exportExcel = async (onlyNew) => {
   toast(currentRole === sapRole
     ? "ดาวน์โหลดไฟล์แล้ว — ระบบบันทึกว่าใบเหล่านี้ส่งเข้า SAP แล้ว"
     : `ดาวน์โหลดไฟล์แล้ว — ไม่นับเป็นการส่งเข้า SAP (นับเฉพาะ Export ของ ${ROLE_LABELS[sapRole]||sapRole})`);
-  loadExportStatus(); loadExportBatches(); loadOrders();
+  loadExportStatus(); loadExportBatches(); loadOrders(); refreshExportPreview();
 };
 
 // ---- user management (admin) ----
