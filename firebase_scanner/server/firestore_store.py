@@ -549,24 +549,42 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
     With `statuses`, other orders are skipped while still filling the page,
     so a run of hidden orders cannot make a page come back empty.
     """
-    q = db().collection(ORDERS)
-    if factory_id:
-        q = q.where("factory_id", "==", factory_id)
-    q = q.order_by("scanned_at", direction=firestore.Query.DESCENDING)
-    if cursor:
-        snap = db().collection(ORDERS).document(cursor).get()
-        if snap.exists:
-            q = q.start_after(snap)
-    if not statuses:
-        q = q.limit(limit + 1)
-    picked = []
-    for d in q.stream():
-        row = d.to_dict()
-        if statuses and row.get("status") not in statuses:
-            continue
-        picked.append((d, row))
-        if len(picked) > limit:
-            break
+    def build(filtered):
+        q = db().collection(ORDERS)
+        if factory_id:
+            q = q.where("factory_id", "==", factory_id)
+        # Firestore skipping the other stages costs one read per order returned;
+        # doing it here in Python costs one per order in the factory, which is
+        # how an approver's page came to read the whole collection.
+        if filtered:
+            q = q.where("status", "in", list(statuses))
+        q = q.order_by("scanned_at", direction=firestore.Query.DESCENDING)
+        if cursor:
+            snap = db().collection(ORDERS).document(cursor).get()
+            if snap.exists:
+                q = q.start_after(snap)
+        if filtered or not statuses:
+            q = q.limit(limit + 1)
+        return q
+
+    def collect(q, skip_in_python):
+        picked = []
+        for d in q.stream():
+            row = d.to_dict()
+            if skip_in_python and row.get("status") not in statuses:
+                continue
+            picked.append((d, row))
+            if len(picked) > limit:
+                break
+        return picked
+
+    if statuses:
+        try:
+            picked = collect(build(True), False)
+        except Exception:  # noqa: BLE001 - the composite index may be missing
+            picked = collect(build(False), True)
+    else:
+        picked = collect(build(False), False)
     has_more = len(picked) > limit
     picked = picked[:limit]
     out = []
@@ -577,6 +595,48 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
         out.append(row)
     next_cursor = picked[-1][0].id if has_more else None
     return out, next_cursor
+
+
+# The stages an order can be in, for counting.  "exported" is a historical
+# status from before the SAP hand-off became a flag on an approved order.
+ORDER_STATUSES = ("draft", "pending_review", "returned_to_review",
+                  "pending_approval", "approved", "exported")
+
+
+def _count(query):
+    """Server-side count: billed per 1000 index entries instead of per document."""
+    from google.cloud.firestore_v1.aggregation import AggregationQuery
+    return int(AggregationQuery(query).count(alias="n").get()[0][0].value)
+
+
+def status_counts(factory_id=None):
+    """How many orders sit in each stage, counted by Firestore.
+
+    The same numbers the workflow bar used to get by reading every order in the
+    factory; a count reads the index, not the documents.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    return {st: _count(base.where("status", "==", st)) for st in ORDER_STATUSES}
+
+
+def sap_pending_count(factory_id=None):
+    """Approved orders with no export mark — None when it cannot be counted.
+
+    Counted as approved minus those carrying an exported_at, because Firestore
+    cannot match a field that was never written.  Needs the composite index in
+    firestore.indexes.json; without it this returns None and the caller falls
+    back to counting from the orders it already holds.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    approved = base.where("status", "==", "approved")
+    try:
+        return _count(approved) - _count(approved.where("exported_at", "!=", None))
+    except Exception:  # noqa: BLE001 - missing index, mainly
+        return None
 
 
 def orders_for_export(factory_id=None, status=None):

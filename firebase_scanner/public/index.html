@@ -3012,6 +3012,7 @@ async function token(){ return auth.currentUser ? await auth.currentUser.getIdTo
 // callers share one request.  Anything that writes clears the lot, so a stale
 // number can never outlive the change that made it stale.
 const API_CACHE_TTL = {"/report": 60000, "/export/status": 60000,
+                       "/orders/counts": 60000,
                        "/export/batches": 60000, "/orders": 30000,
                        "/export/preview": 30000, "/factories": 300000};
 const _apiCache = new Map();
@@ -3821,7 +3822,8 @@ window.ensureAllOrders = async () => {
 // the status filter.  A gate is clickable only if the user's role may see that
 // stage: applyRole already strips the filter options the server would not
 // return, so the bar follows the select instead of repeating the rules.
-// Counts come from /report (statuses) and /export/status (not yet in SAP).
+// Counts come from /orders/counts, which Firestore counts in the index; the
+// pages that read every order (/report, /export/status) are no longer involved.
 let wfCounts = null, wfSapPending = null;
 const WF_GATES = [
   {s:"draft", label:"ร่าง", who:"Staff ตรวจแล้วส่งตรวจ", tone:"var(--indigo)",
@@ -3886,10 +3888,12 @@ window.wfGo = (s) => {
   applyOrderFilters();
 };
 let wfFetching = null;
-window.refreshWorkflowCounts = () => wfFetching ||= Promise.all([
-  api("/report").then(r => r.json()).then(r => { wfCounts = r.status_counts || {}; }).catch(() => {}),
-  api("/export/status").then(r => r.json()).then(j => { wfSapPending = j.pending ?? null; }).catch(() => {}),
-]).then(renderWorkflowBar).finally(() => { wfFetching = null; });
+window.refreshWorkflowCounts = () => wfFetching ||= api("/orders/counts")
+  .then(r => r.json())
+  .then(j => { wfCounts = j.status_counts || {}; wfSapPending = j.sap_pending ?? null; })
+  .catch(() => {})
+  .then(renderWorkflowBar)
+  .finally(() => { wfFetching = null; });
 
 let ordersCursor = null;
 let ordersLoadedAt = 0;

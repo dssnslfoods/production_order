@@ -110,6 +110,24 @@ class TestOrders:
         assert len(resp.json()["orders"]) == 1
         assert resp.json()["next_cursor"] is None
 
+    def test_counts_come_from_firestore_not_a_full_read(self, client):
+        with patch("main.store") as mock_store:
+            mock_store.status_counts.return_value = {"draft": 2, "approved": 5}
+            mock_store.sap_pending_count.return_value = 3
+            resp = client.get("/api/orders/counts", headers={"Authorization": "Bearer test"})
+        assert resp.json() == {"status_counts": {"draft": 2, "approved": 5}, "sap_pending": 3}
+        assert mock_store.status_counts.call_args.kwargs["factory_id"] == "f1"
+        mock_store.list_orders.assert_not_called()
+
+    def test_counts_fall_back_when_the_index_is_missing(self, client):
+        rows = [{"status": "approved", "document_date": "2026-07-01"}]
+        with patch("main.store") as mock_store, \
+             patch("main.analytics.load_orders", return_value=rows):
+            mock_store.status_counts.return_value = {"approved": 1}
+            mock_store.sap_pending_count.return_value = None
+            resp = client.get("/api/orders/counts", headers={"Authorization": "Bearer test"})
+        assert resp.json()["sap_pending"] == 1
+
     def test_get_order_not_found(self, client):
         with patch("main.store") as mock_store:
             mock_store.get_order.return_value = None

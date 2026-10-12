@@ -734,6 +734,21 @@ def orders(limit: int = 100, cursor: Optional[str] = None,
     return {"orders": items, "next_cursor": next_cursor}
 
 
+@app.get("/api/orders/counts")
+def order_counts(user=Depends(auth.verify_token)):
+    """Stage counts for the workflow bar, without reading every order.
+
+    The bar used to take these from /report and /export/status, each of which
+    reads the factory's whole collection; these are counted in Firestore.
+    """
+    fid = _fid(user)
+    counts = store.status_counts(factory_id=fid)
+    pending = store.sap_pending_count(factory_id=fid)
+    if pending is None:
+        pending = analytics.sap_status(analytics.load_orders(factory_id=fid))["pending"]
+    return {"status_counts": counts, "sap_pending": pending}
+
+
 @app.get("/api/orders/{order_id}")
 def order_detail(order_id: str, user=Depends(auth.verify_token)):
     o = _visible_order(order_id, user)

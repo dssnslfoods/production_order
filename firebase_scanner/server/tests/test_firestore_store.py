@@ -514,7 +514,23 @@ class TestListOrdersStatusFilter:
         d.to_dict.return_value = {"status": status, "scanned_at": None}
         return d
 
-    def test_hidden_orders_do_not_shorten_the_page(self):
+    def test_firestore_filters_the_stages_instead_of_python(self):
+        docs = [self._doc(i, "pending_approval") for i in range(5, 9)]
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.order_by.return_value = q
+            q.limit.return_value = q
+            q.stream.return_value = iter(docs)
+            out, cursor = store.list_orders(limit=3, statuses=("pending_approval",))
+        assert [o["id"] for o in out] == ["o5", "o6", "o7"]
+        assert cursor == "o7"
+        assert ("status", "in", ["pending_approval"]) in [c.args for c in q.where.call_args_list]
+        q.limit.assert_called_once_with(4)
+
+    def test_hidden_orders_do_not_shorten_the_page_without_the_index(self):
+        # No composite index yet: fall back to reading and skipping in Python.
         docs = [self._doc(i, "draft") for i in range(5)] + \
                [self._doc(i, "pending_approval") for i in range(5, 9)]
         with patch.object(store, "db") as mock_db:
@@ -522,11 +538,11 @@ class TestListOrdersStatusFilter:
             mock_db().collection.return_value = q
             q.where.return_value = q
             q.order_by.return_value = q
-            q.stream.return_value = iter(docs)
+            q.limit.return_value = q
+            q.stream.side_effect = [RuntimeError("needs index"), iter(docs)]
             out, cursor = store.list_orders(limit=3, statuses=("pending_approval",))
         assert [o["id"] for o in out] == ["o5", "o6", "o7"]
         assert cursor == "o7"
-        q.limit.assert_not_called()
 
 
 class TestFutureDocumentDate:
@@ -541,3 +557,25 @@ class TestFutureDocumentDate:
 
     def test_missing_date_is_not_flagged_here(self):
         assert store._review_reasons({"document_date": None, "lines": []}) == []
+
+
+class TestCounts:
+    def test_sap_pending_is_approved_minus_exported(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=[1420, 1050]):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            assert store.sap_pending_count(factory_id="f1") == 370
+
+    def test_sap_pending_is_none_without_the_index(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=Exception("needs index")):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            assert store.sap_pending_count(factory_id="f1") is None
+
+    def test_status_counts_covers_every_stage(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", return_value=7):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            out = store.status_counts(factory_id="f1")
+        assert set(out) == set(store.ORDER_STATUSES)
+        assert all(v == 7 for v in out.values())
