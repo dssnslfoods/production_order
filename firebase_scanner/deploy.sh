@@ -24,7 +24,8 @@ gcloud run deploy scanner-api \
   --region "$REGION" \
   --allow-unauthenticated \
   --memory 2Gi \
-  --cpu 1 \
+  --cpu 2 \
+  --concurrency 8 \
   --timeout 3600 \
   --set-env-vars "STORAGE_BUCKET=$STORAGE_BUCKET,ALLOWED_EMAILS=$ALLOWED_EMAILS,CLAUDE_API_KEY=$CLAUDE_API_KEY,GEMINI_API_KEY=$GEMINI_API_KEY,OPENAI_API_KEY=$OPENAI_API_KEY"
 
