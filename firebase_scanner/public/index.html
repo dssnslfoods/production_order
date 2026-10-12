@@ -1246,7 +1246,7 @@
         <div class="card panel">
           <div class="between" style="margin-bottom:16px">
             <div class="phead" style="margin:0"><span class="pico" style="background:rgba(52,211,153,.16);color:var(--emerald)"><svg viewBox="0 0 24 24"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="9" y1="16" x2="13" y2="16"/></svg></span><h2>รายการที่สแกนแล้ว</h2></div>
-            <button class="ghost sm" onclick="loadOrders();refreshWorkflowCounts()">รีเฟรช</button>
+            <button class="ghost sm" onclick="clearApiCache();loadOrders();refreshWorkflowCounts()">รีเฟรช</button>
           </div>
 
           <div id="returnedBanner" class="returned-banner hidden">
@@ -1560,7 +1560,7 @@
         <div class="card panel">
           <div class="between" style="margin-bottom:16px">
             <div class="phead" style="margin:0"><span class="pico" style="background:rgba(16,185,129,.16);color:var(--emerald)"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg></span><h2>ประวัติการส่งเข้า SAP</h2></div>
-            <button class="ghost sm" onclick="loadExportBatches()">รีเฟรช</button>
+            <button class="ghost sm" onclick="clearApiCache();loadExportBatches()">รีเฟรช</button>
           </div>
           <div id="expHistory" class="scroll-x"><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
         </div>
@@ -3005,13 +3005,47 @@ function toast(m){ const t=$("toast"); t.textContent=m; t.classList.add("show");
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3000); }
 
 async function token(){ return auth.currentUser ? await auth.currentUser.getIdToken() : null; }
+// Read-only endpoints the pages ask for over and over: opening the order list
+// re-reads /report and /export/status, and every action used to refetch both
+// plus the whole order list again.  Each of those reads thousands of documents
+// server-side, so the same answer is reused for a few seconds and simultaneous
+// callers share one request.  Anything that writes clears the lot, so a stale
+// number can never outlive the change that made it stale.
+const API_CACHE_TTL = {"/report": 60000, "/export/status": 60000,
+                       "/export/batches": 60000, "/orders": 30000,
+                       "/export/preview": 30000, "/factories": 300000};
+const _apiCache = new Map();
+function _cacheTtl(path){
+  const key = Object.keys(API_CACHE_TTL).find(k => path === k || path.startsWith(k + "?"));
+  return key ? API_CACHE_TTL[key] : 0;
+}
+window.clearApiCache = () => _apiCache.clear();
 async function api(path, opts={}){
+  const method = (opts.method || "GET").toUpperCase();
+  const ttl = method === "GET" && !opts.fresh ? _cacheTtl(path) : 0;
+  if(ttl){
+    const hit = _apiCache.get(path);
+    if(hit && Date.now() - hit.at < ttl){
+      try{ return (await hit.p).clone(); }catch(e){ _apiCache.delete(path); }
+    }
+  }
   const t = await token();
   const headers = Object.assign({Authorization:"Bearer "+t}, opts.headers||{});
   const ctrl = new AbortController();
   const ms = path.startsWith("/process") ? 300000 : 60000;
   const timer = setTimeout(() => ctrl.abort(), ms);
-  try{ return await fetch("/api"+path, Object.assign({}, opts, {headers, signal:ctrl.signal})); }
+  const p = fetch("/api"+path, Object.assign({}, opts, {headers, signal:ctrl.signal}));
+  if(ttl) _apiCache.set(path, {at: Date.now(), p});
+  try{
+    const r = await p;
+    // A write changes what every cached read would say; drop them all.
+    if(method !== "GET") _apiCache.clear();
+    if(ttl && !r.ok) _apiCache.delete(path);
+    return ttl ? r.clone() : r;
+  }catch(e){
+    _apiCache.delete(path);
+    throw e;
+  }
   finally{ clearTimeout(timer); }
 }
 
@@ -3858,15 +3892,22 @@ window.refreshWorkflowCounts = () => wfFetching ||= Promise.all([
 ]).then(renderWorkflowBar).finally(() => { wfFetching = null; });
 
 let ordersCursor = null;
+let ordersLoadedAt = 0;
 window.loadOrders = async (append, limit = 50) => {
   try{
     let url = "/orders?limit=" + limit;
     if(append && ordersCursor) url += "&cursor=" + encodeURIComponent(ordersCursor);
     const j = await (await api(url)).json();
     const items = j.orders||[];
-    ordersCursor = j.next_cursor || null;
+    // Leaving the order list and coming back re-reads the first page; that must
+    // not throw away a full list already in hand, or filtering downloads all
+    // 2000+ orders again.  A write clears the cache, so a kept list is current.
+    const keepFuller = !append && allOrders.length > items.length
+      && Date.now() - ordersLoadedAt < 60000;
+    if(!keepFuller) ordersCursor = j.next_cursor || null;
     if(append) allOrders = allOrders.concat(items);
-    else allOrders = items;
+    else if(!keepFuller) allOrders = items;
+    ordersLoadedAt = Date.now();
     applyOrderFilters();
     const lb = $("loadMoreBar");
     if(lb && !loadingAll) lb.innerHTML = ordersCursor
@@ -4494,7 +4535,7 @@ window.doFlush = async () => {
     $("flushConfirm").value = "";
     await loadFlushPreview();
     // Everything downstream reads from the collections that were just emptied.
-    ordersCursor = null; allOrders = []; fcData = null; hlData = null; wfCounts = null; wfSapPending = null;
+    ordersCursor = null; allOrders = []; ordersLoadedAt = 0; clearApiCache(); fcData = null; hlData = null; wfCounts = null; wfSapPending = null;
     loadOrders(); loadPending(); loadReport();
   }catch(e){ toast("ลบไม่สำเร็จ"); }
   finally{ btn.textContent = "ล้างข้อมูลถาวร"; flushGate(); }
