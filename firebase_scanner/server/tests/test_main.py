@@ -645,7 +645,6 @@ class TestPagination:
                 resp = c.get(path)
             assert resp.status_code == 403
             mock_store.list_orders.assert_not_called()
-            mock_store.export_status.assert_not_called()
         finally:
             app.dependency_overrides.clear()
 
@@ -667,9 +666,10 @@ class TestPagination:
                 mock_store.get_permissions.return_value = {"reviewer": ["edit_order"]}
                 mock_store.list_orders.return_value = ([], None)
                 c.get("/api/orders")
-                c.get("/api/export/status")
+                with patch("main.analytics.load_orders", return_value=[]) as load:
+                    c.get("/api/export/status")
             assert mock_store.list_orders.call_args.kwargs["factory_id"] == "f2"
-            mock_store.export_status.assert_called_once_with(factory_id="f2")
+            assert load.call_args.kwargs["factory_id"] == "f2"
         finally:
             app.dependency_overrides.clear()
 
@@ -885,11 +885,10 @@ class TestExportTracking:
             assert st.mark_exported.call_args[0][0] == ["mine", "theirs"]
 
     def test_status_is_factory_wide_for_approver(self, client):
-        with patch("main.store") as st:
-            st.export_status.return_value = {"pending": 0, "exported": 0,
-                                             "oldest_pending": None}
-            client.get("/api/export/status")
-            assert "approved_by" not in st.export_status.call_args.kwargs
+        # Every approver sees every approved order, not only the ones they approved.
+        rows = [dict(_order_row("theirs"), approved_by="left@test.com")]
+        with patch("main.analytics.load_orders", return_value=rows):
+            assert client.get("/api/export/status").json()["pending"] == 1
 
     def test_batches_are_factory_wide_for_approver(self, client):
         with patch("main.store") as st:
@@ -969,11 +968,13 @@ class TestExportTracking:
             assert st.log_activity.call_args[0][0] == "export"
 
     def test_status_endpoint(self, client):
-        with patch("main.store") as st:
-            st.export_status.return_value = {"pending": 7, "exported": 100,
-                                             "oldest_pending": "2026-06-01"}
+        # Counted from the cached order list, not a fresh read of every doc.
+        rows = [_order_row("a"), _order_row("b", exported=True)]
+        with patch("main.analytics.load_orders", return_value=rows) as load:
             r = client.get("/api/export/status")
-            assert r.json()["pending"] == 7
+            assert r.json() == {"pending": 1, "exported": 1,
+                                "oldest_pending": "2026-07-01"}
+            assert load.call_args.kwargs["factory_id"] == "f1"
 
     def test_undo_restores_and_is_logged(self, client):
         with patch("main.store") as st:

@@ -675,7 +675,7 @@ def report(user=Depends(auth.verify_token)):
     import datetime
     from collections import Counter
     fid = _fid(user)
-    orders, _ = store.list_orders(limit=2000, factory_id=fid)
+    orders = analytics.load_orders(factory_id=fid)
     today = datetime.datetime.utcnow().date().isoformat()
     today_count = sum(1 for o in orders if (o.get("scanned_at") or "").startswith(today))
     runs = store.list_runs(limit=20, factory_id=fid)
@@ -955,7 +955,7 @@ def export_status(user=Depends(auth.verify_token)):
 
     Factory-wide for every role: any approver may hand over any approved order,
     so one who leaves cannot strand the orders they approved."""
-    return store.export_status(factory_id=_fid(user))
+    return analytics.sap_status(analytics.load_orders(factory_id=_fid(user)))
 
 
 @app.get("/api/export/batches")

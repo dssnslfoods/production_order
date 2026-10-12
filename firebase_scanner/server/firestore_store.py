@@ -1192,28 +1192,6 @@ def mark_exported(order_ids, user_email, meta=None, factory_id=None):
     return batch_ref.id
 
 
-def export_status(factory_id=None, approved_by=None):
-    """How many approved orders are still waiting to go into SAP."""
-    q = db().collection(ORDERS)
-    if factory_id:
-        q = q.where("factory_id", "==", factory_id)
-    pending, exported, oldest = 0, 0, None
-    for d in q.stream():
-        row = d.to_dict() or {}
-        if row.get("status") != "approved":
-            continue
-        if approved_by and row.get("approved_by") != approved_by:
-            continue
-        if row.get("exported_at"):
-            exported += 1
-        else:
-            pending += 1
-            date = (row.get("document_date") or "")[:10]
-            if date and (oldest is None or date < oldest):
-                oldest = date
-    return {"pending": pending, "exported": exported, "oldest_pending": oldest}
-
-
 def list_export_batches(limit=20, factory_id=None):
     q = db().collection(EXPORT_BATCHES)
     if factory_id:

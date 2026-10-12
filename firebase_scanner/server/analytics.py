@@ -27,32 +27,54 @@ MIN_MONTHS_FOR_TREND = 3
 FORECAST_TREND_WINDOW = 6      # months of history used to fit the trend
 FORECAST_CLAMP = (0.5, 2.0)    # forecast must stay within this band of recent average
 
-_cache = {"at": 0.0, "orders": None}
+_cache = {}                    # factory_id (or "__all__") -> {"at": float, "orders": list}
 
 
 # ---------------------------------------------------------------------------
 # Loading and normalisation
 # ---------------------------------------------------------------------------
 def load_orders(force=False, factory_id=None):
-    """All orders, cached briefly so a burst of questions hits Firestore once."""
+    """All orders, cached briefly so a burst of questions hits Firestore once.
+
+    Each factory keeps its own entry with its own age; the dashboard, the Q&A
+    and the SAP hand-off counter all read through here, so one factory's burst
+    of pages costs a single pass over its orders.
+    """
     cache_key = factory_id or "__all__"
-    now = time.time()
     cached = _cache.get(cache_key)
-    if not force and cached is not None and now - _cache.get("at", 0) < ORDER_CACHE_TTL:
-        return cached
+    if not force and cached and time.time() - cached["at"] < ORDER_CACHE_TTL:
+        return cached["orders"]
     data, _ = store.list_orders(limit=5000, factory_id=factory_id)
-    _cache[cache_key] = data
-    _cache["at"] = now
-    # keep backward compat for the old key
-    if cache_key != "__all__":
-        _cache["orders"] = None
-    else:
-        _cache["orders"] = data
+    _cache[cache_key] = {"at": time.time(), "orders": data}
     return data
 
 
 def invalidate_cache():
-    _cache["orders"] = None
+    """Drop every factory's entry — a write anywhere can change any of them."""
+    _cache.clear()
+
+
+def sap_status(orders, approved_by=None):
+    """How many approved orders are still waiting to go into SAP.
+
+    Counted from orders already in hand, so the export page does not re-read
+    every document in the factory just to show two numbers.
+    """
+    pending = exported = 0
+    oldest = None
+    for row in orders:
+        if row.get("status") != "approved":
+            continue
+        if approved_by and row.get("approved_by") != approved_by:
+            continue
+        if row.get("exported_at"):
+            exported += 1
+            continue
+        pending += 1
+        date = (row.get("document_date") or "")[:10]
+        if date and (oldest is None or date < oldest):
+            oldest = date
+    return {"pending": pending, "exported": exported, "oldest_pending": oldest}
 
 
 def _norm(s):
