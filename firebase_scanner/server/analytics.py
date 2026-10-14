@@ -54,6 +54,40 @@ def invalidate_cache():
     _cache.clear()
 
 
+DASHBOARD_STATS_TTL = 900      # seconds; see dashboard_stats
+_stats_cache = {}              # factory_id (or "__all__") -> {"at", "stats"}
+
+
+def dashboard_stats(factory_id=None, now=None):
+    """Uploader ranking and plan-vs-issued variance for the dashboard.
+
+    These two need every order's documents - no count query can rank uploaders
+    it does not know of or take a median - and the dashboard is the first page
+    everyone lands on, so computing them per visit was most of the Firestore
+    bill.  They are cumulative statistics over thousands of orders, so they are
+    recomputed at most every 15 minutes and the page shows when; a write does
+    NOT clear this cache, by design.  Every other dashboard number stays live.
+    """
+    key = factory_id or "__all__"
+    now = time.time() if now is None else now
+    hit = _stats_cache.get(key)
+    if hit and now - hit["at"] < DASHBOARD_STATS_TTL:
+        return hit["stats"]
+    orders = load_orders(factory_id=factory_id)
+    counter = {}
+    for o in orders:
+        by = o.get("scanned_by") or "ระบบ"
+        counter[by] = counter.get(by, 0) + 1
+    top = sorted(counter.items(), key=lambda kv: -kv[1])[:20]
+    stats = {
+        "uploaders": [{"email": k, "count": v} for k, v in top],
+        "variance": plan_variance([o for o in orders if o.get("status") == "approved"]),
+        "computed_at": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(),
+    }
+    _stats_cache[key] = {"at": now, "stats": stats}
+    return stats
+
+
 def sap_status(orders, approved_by=None):
     """How many approved orders are still waiting to go into SAP.
 

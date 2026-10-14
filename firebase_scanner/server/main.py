@@ -673,36 +673,35 @@ def set_schedule(body: ScheduleIn, user=Depends(admin_only)):
 @app.get("/api/report")
 def report(user=Depends(auth.verify_token)):
     import datetime
-    from collections import Counter
     fid = _fid(user)
-    orders = analytics.load_orders(factory_id=fid)
-    today = datetime.datetime.utcnow().date().isoformat()
-    today_count = sum(1 for o in orders if (o.get("scanned_at") or "").startswith(today))
+    # Live, counted by Firestore: costs a few reads instead of every order.
+    day = datetime.datetime.now(datetime.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    try:
+        today_count = store.count_scanned_between(day, day + datetime.timedelta(days=1),
+                                                  factory_id=fid)
+    except Exception:  # noqa: BLE001 - composite index missing: count the old way
+        today = day.date().isoformat()
+        today_count = sum(1 for o in analytics.load_orders(factory_id=fid)
+                          if (o.get("scanned_at") or "").startswith(today))
+    status_counts = {k: v for k, v in store.status_counts(factory_id=fid).items() if v}
     runs = store.list_runs(limit=20, factory_id=fid)
     total_skipped = sum(r.get("skipped", 0) for r in runs)
-
-    upload_counter = Counter()
-    for o in orders:
-        by = o.get("scanned_by") or "ระบบ"
-        upload_counter[by] += 1
-    uploaders = [{"email": k, "count": v} for k, v in upload_counter.most_common(20)]
-
     approvals = store.list_activity(limit=50, factory_id=fid)
     approval_logs = [a for a in approvals if a.get("action") in ("approve", "bulk_approve")]
-
-    approved = [o for o in orders if o.get("status") == "approved"]
-    variance = analytics.plan_variance(approved)
-    status_counts = Counter(o.get("status") or "unknown" for o in orders)
+    # Need every document; refreshed at most every 15 minutes.
+    stats = analytics.dashboard_stats(factory_id=fid)
 
     return {
         "total_scanned": store.count_orders(factory_id=fid),
         "today_scanned": today_count,
         "total_skipped": total_skipped,
         "runs": runs,
-        "uploaders": uploaders,
+        "uploaders": stats["uploaders"],
         "approval_logs": approval_logs[:20],
-        "variance": variance,
-        "status_counts": dict(status_counts),
+        "variance": stats["variance"],
+        "stats_computed_at": stats["computed_at"],
+        "status_counts": status_counts,
     }
 
 

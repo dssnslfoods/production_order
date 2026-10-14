@@ -621,6 +621,15 @@ def status_counts(factory_id=None):
     return {st: _count(base.where("status", "==", st)) for st in ORDER_STATUSES}
 
 
+def count_scanned_between(start, end, factory_id=None):
+    """Orders whose scanned_at falls in [start, end), counted by Firestore."""
+    q = db().collection(ORDERS)
+    if factory_id:
+        q = q.where("factory_id", "==", factory_id)
+    q = q.where("scanned_at", ">=", start).where("scanned_at", "<", end)
+    return _count(q)
+
+
 def sap_pending_count(factory_id=None):
     """Approved orders with no export mark — None when it cannot be counted.
 

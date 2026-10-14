@@ -35,6 +35,20 @@
           "order": "DESCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "production_orders",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "factory_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "scanned_at",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": []

@@ -128,6 +128,24 @@ class TestOrders:
             resp = client.get("/api/orders/counts", headers={"Authorization": "Bearer test"})
         assert resp.json()["sap_pending"] == 1
 
+    def test_report_counts_live_and_reads_orders_only_for_the_stats(self, client):
+        stats = {"uploaders": [{"email": "a@x", "count": 3}], "variance": {"ready": False},
+                 "computed_at": "2026-10-14T05:00:00+00:00"}
+        with patch("main.store") as mock_store, \
+             patch("main.analytics.dashboard_stats", return_value=stats) as ds:
+            mock_store.count_scanned_between.return_value = 4
+            mock_store.status_counts.return_value = {"draft": 2, "approved": 0}
+            mock_store.count_orders.return_value = 9
+            mock_store.list_runs.return_value = []
+            mock_store.list_activity.return_value = []
+            r = client.get("/api/report", headers={"Authorization": "Bearer test"}).json()
+        assert r["today_scanned"] == 4 and r["total_scanned"] == 9
+        assert r["status_counts"] == {"draft": 2}          # zero stages left out, as before
+        assert r["uploaders"] == stats["uploaders"]
+        assert r["stats_computed_at"] == stats["computed_at"]
+        assert ds.call_args.kwargs["factory_id"] == "f1"
+        mock_store.list_orders.assert_not_called()
+
     def test_get_order_not_found(self, client):
         with patch("main.store") as mock_store:
             mock_store.get_order.return_value = None

@@ -474,3 +474,28 @@ class TestOrderCacheScope:
                           return_value=([{"id": "fresh"}], None)) as ls:
             assert analytics.load_orders(factory_id="f1") == [{"id": "fresh"}]
             assert ls.call_count == 1
+
+
+class TestDashboardStats:
+    def setup_method(self):
+        analytics._stats_cache.clear()
+
+    def test_recomputed_only_after_fifteen_minutes(self):
+        rows = [{"scanned_by": "a@x", "status": "approved", "lines": []},
+                {"scanned_by": "a@x", "status": "draft", "lines": []},
+                {"scanned_by": None, "status": "draft", "lines": []}]
+        with patch.object(analytics, "load_orders", return_value=rows) as load:
+            first = analytics.dashboard_stats(factory_id="f1", now=1000)
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 899)
+            assert load.call_count == 1
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 900)
+            assert load.call_count == 2
+        assert first["uploaders"] == [{"email": "a@x", "count": 2}, {"email": "ระบบ", "count": 1}]
+        assert first["computed_at"].startswith("1970-01-01T00:16:40")
+
+    def test_a_write_does_not_clear_it(self):
+        with patch.object(analytics, "load_orders", return_value=[]) as load:
+            analytics.dashboard_stats(factory_id="f1", now=0)
+            analytics.invalidate_cache()
+            analytics.dashboard_stats(factory_id="f1", now=10)
+        assert load.call_count == 1
