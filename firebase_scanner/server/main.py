@@ -1029,11 +1029,16 @@ def export_preview(from_date: Optional[str] = None, to_date: Optional[str] = Non
                    field: str = "document_date", status: str = "approved",
                    only_new: bool = False, export_factory: Optional[str] = None,
                    user=Depends(auth.verify_token)):
-    """How many orders (and Excel rows) the current filter would export."""
+    """How many orders (and Excel rows) the current filter would export.
+
+    already_exported counts the ones that have been in an SAP export before, so
+    the page can warn before a re-export puts them in front of SAP again.
+    """
     data, _ = _export_selection(from_date, to_date, field, status, only_new,
                                 export_factory, user)
     return {"orders": len(data),
-            "rows": sum(len(o.get("lines") or []) or 1 for o in data)}
+            "rows": sum(len(o.get("lines") or []) or 1 for o in data),
+            "already_exported": sum(1 for o in data if o.get("exported_at"))}
 
 
 @app.get("/api/export")

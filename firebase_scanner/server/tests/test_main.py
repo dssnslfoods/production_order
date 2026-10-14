@@ -985,6 +985,15 @@ class TestExportTracking:
             client.get("/api/export")
             assert st.log_activity.call_args[0][0] == "export"
 
+    def test_preview_counts_orders_already_sent_to_sap(self, client):
+        rows = [_order_row("a"), _order_row("b", exported=True), _order_row("c", exported=True)]
+        with patch("main.store") as st:
+            st.orders_for_export.return_value = rows
+            r = client.get("/api/export/preview?status=approved")
+        assert r.json()["orders"] == 3
+        assert r.json()["already_exported"] == 2
+        st.mark_exported.assert_not_called()
+
     def test_status_endpoint(self, client):
         # Counted from the cached order list, not a fresh read of every doc.
         rows = [_order_row("a"), _order_row("b", exported=True)]

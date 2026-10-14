@@ -1520,6 +1520,7 @@
               <label class="l-confirm" style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
                 <input type="checkbox" id="expOnlyNew"> เฉพาะใบที่ยังไม่เคย Export
               </label>
+              <div id="expDupWarn" class="hidden" style="margin:6px 0 0 26px;font-size:12.5px;color:#b45309"></div>
             </div>
 
             <div id="exportPreview" class="hint" style="margin-top:14px"></div>
@@ -3001,8 +3002,8 @@ let currentRole = "staff";
 let currentPerms = [];
 let allPerms = {};
 
-function toast(m){ const t=$("toast"); t.textContent=m; t.classList.add("show");
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3000); }
+function toast(m, ms=3000){ const t=$("toast"); t.textContent=m; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),ms); }
 
 async function token(){ return auth.currentUser ? await auth.currentUser.getIdToken() : null; }
 // Read-only endpoints the pages ask for over and over: opening the order list
@@ -5351,9 +5352,18 @@ window.refreshExportPreview = debounce(async () => {
     const r = await api("/export/preview?"+p.toString());
     const j = await r.json();
     if(!r.ok){ box.textContent = j.detail || "นับรายการไม่สำเร็จ"; return; }
+    const dup = j.already_exported || 0;
     box.innerHTML = j.orders
       ? `<b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถว`
+        + (dup ? ` · <b style="color:#b45309">${fmt(dup)} ใบเคยส่ง SAP แล้ว</b>` : "")
       : "ไม่มีใบที่ตรงกับตัวกรอง";
+    // Advice only: the checkbox stays exactly as the user left it.
+    const warn = $("expDupWarn");
+    if(warn){
+      const show = dup > 0 && !onlyNew;
+      warn.classList.toggle("hidden", !show);
+      if(show) warn.textContent = `⚠ ช่วงวันที่นี้มี ${fmt(dup)} ใบที่เคยส่ง SAP แล้ว — ติ๊กช่องนี้ถ้าไม่ต้องการให้ซ้ำ`;
+    }
   }catch(e){ box.textContent = ""; }
 }, 250);
 window.bindExportPreview = () => {
@@ -5385,6 +5395,13 @@ window.exportExcel = async (onlyNew) => {
 
   const prog = $("exportProgress");
   prog.innerHTML = '<span class="spin"></span> กำลังสร้างไฟล์…';
+  // Asked before the export, because the export itself marks every order in
+  // the file as sent and the count would read zero afterwards.
+  let dupInFile = 0;
+  try{
+    const pv = await api("/export/preview?"+p.toString(), {fresh:true});
+    if(pv.ok) dupInFile = (await pv.json()).already_exported || 0;
+  }catch(e){}
   const r = await api("/export?"+p.toString());
   if(!r.ok){
     const err = await r.json().catch(()=>({}));
@@ -5402,9 +5419,13 @@ window.exportExcel = async (onlyNew) => {
   prog.textContent = "";
   // Only the admin-designated role's export counts as handed over to SAP (main.export).
   const sapRole = window._sapExportRole || "approver";
-  toast(currentRole === sapRole
+  toast((currentRole === sapRole
     ? "ดาวน์โหลดไฟล์แล้ว — ระบบบันทึกว่าใบเหล่านี้ส่งเข้า SAP แล้ว"
-    : `ดาวน์โหลดไฟล์แล้ว — ไม่นับเป็นการส่งเข้า SAP (นับเฉพาะ Export ของ ${ROLE_LABELS[sapRole]||sapRole})`);
+    : `ดาวน์โหลดไฟล์แล้ว — ไม่นับเป็นการส่งเข้า SAP (นับเฉพาะ Export ของ ${ROLE_LABELS[sapRole]||sapRole})`)
+    + (dupInFile ? ` · ⚠ ในไฟล์นี้มี ${fmt(dupInFile)} ใบที่เคยส่ง SAP แล้ว` : ""),
+    dupInFile ? 10000 : 3000);
+  // The export is a GET but it marks orders as sent; cached counts are now wrong.
+  clearApiCache();
   loadExportStatus(); loadExportBatches(); loadOrders(); refreshExportPreview();
 };
 
