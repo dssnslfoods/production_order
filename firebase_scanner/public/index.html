@@ -3034,7 +3034,10 @@ function _cacheTtl(path){
   const key = Object.keys(API_CACHE_TTL).find(k => path === k || path.startsWith(k + "?"));
   return key ? API_CACHE_TTL[key] : 0;
 }
-window.clearApiCache = () => _apiCache.clear();
+// Also drops the order list kept between visits (loadOrders): after a write
+// that list is out of date, and keeping it is what left an approved order
+// showing as still waiting until the page was reloaded.
+window.clearApiCache = () => { _apiCache.clear(); ordersLoadedAt = 0; };
 async function api(path, opts={}){
   const method = (opts.method || "GET").toUpperCase();
   const ttl = method === "GET" && !opts.fresh ? _cacheTtl(path) : 0;
@@ -3054,7 +3057,7 @@ async function api(path, opts={}){
   try{
     const r = await p;
     // A write changes what every cached read would say; drop them all.
-    if(method !== "GET") _apiCache.clear();
+    if(method !== "GET") clearApiCache();
     if(ttl && !r.ok) _apiCache.delete(path);
     return ttl ? r.clone() : r;
   }catch(e){
@@ -3919,13 +3922,16 @@ window.loadOrders = async (append, limit = 50) => {
     const items = j.orders||[];
     // Leaving the order list and coming back re-reads the first page; that must
     // not throw away a full list already in hand, or filtering downloads all
-    // 2000+ orders again.  A write clears the cache, so a kept list is current.
+    // 2000+ orders again.  Only an unchanged list may be kept: every write and
+    // every refresh goes through clearApiCache, which zeroes ordersLoadedAt.
+    // Keeping does not extend the window - the list is at most 60s old.
     const keepFuller = !append && allOrders.length > items.length
       && Date.now() - ordersLoadedAt < 60000;
-    if(!keepFuller) ordersCursor = j.next_cursor || null;
-    if(append) allOrders = allOrders.concat(items);
-    else if(!keepFuller) allOrders = items;
-    ordersLoadedAt = Date.now();
+    if(!keepFuller){
+      ordersCursor = j.next_cursor || null;
+      allOrders = append ? allOrders.concat(items) : items;
+      ordersLoadedAt = Date.now();
+    }
     applyOrderFilters();
     const lb = $("loadMoreBar");
     if(lb && !loadingAll) lb.innerHTML = ordersCursor
