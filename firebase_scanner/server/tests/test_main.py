@@ -702,10 +702,11 @@ class TestPagination:
                 mock_store.get_permissions.return_value = {"reviewer": ["edit_order"]}
                 mock_store.list_orders.return_value = ([], None)
                 c.get("/api/orders")
-                with patch("main.analytics.load_orders", return_value=[]) as load:
-                    c.get("/api/export/status")
+                mock_store.sap_status_counted.return_value = {"pending": 0, "exported": 0,
+                                                              "oldest_pending": None}
+                c.get("/api/export/status")
             assert mock_store.list_orders.call_args.kwargs["factory_id"] == "f2"
-            assert load.call_args.kwargs["factory_id"] == "f2"
+            assert mock_store.sap_status_counted.call_args.kwargs["factory_id"] == "f2"
         finally:
             app.dependency_overrides.clear()
 
@@ -923,7 +924,8 @@ class TestExportTracking:
     def test_status_is_factory_wide_for_approver(self, client):
         # Every approver sees every approved order, not only the ones they approved.
         rows = [dict(_order_row("theirs"), approved_by="left@test.com")]
-        with patch("main.analytics.load_orders", return_value=rows):
+        with patch("main.store.sap_status_counted", side_effect=Exception("no index")), \
+             patch("main.analytics.load_orders", return_value=rows):
             assert client.get("/api/export/status").json()["pending"] == 1
 
     def test_batches_are_factory_wide_for_approver(self, client):
@@ -1012,10 +1014,19 @@ class TestExportTracking:
         assert r.json()["already_exported"] == 2
         st.mark_exported.assert_not_called()
 
-    def test_status_endpoint(self, client):
-        # Counted from the cached order list, not a fresh read of every doc.
+    def test_status_endpoint_is_counted_in_firestore(self, client):
+        counted = {"pending": 3, "exported": 9, "oldest_pending": "2026-06-01"}
+        with patch("main.store.sap_status_counted", return_value=counted) as sc, \
+             patch("main.analytics.load_orders") as load:
+            r = client.get("/api/export/status")
+        assert r.json() == counted
+        assert sc.call_args.kwargs["factory_id"] == "f1"
+        load.assert_not_called()
+
+    def test_status_endpoint_falls_back_to_the_full_read(self, client):
         rows = [_order_row("a"), _order_row("b", exported=True)]
-        with patch("main.analytics.load_orders", return_value=rows) as load:
+        with patch("main.store.sap_status_counted", side_effect=Exception("needs index")), \
+             patch("main.analytics.load_orders", return_value=rows) as load:
             r = client.get("/api/export/status")
             assert r.json() == {"pending": 1, "exported": 1,
                                 "oldest_pending": "2026-07-01"}

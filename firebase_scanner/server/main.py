@@ -968,8 +968,15 @@ def export_status(user=Depends(auth.verify_token)):
     """How many approved orders have not yet been handed to SAP.
 
     Factory-wide for every role: any approver may hand over any approved order,
-    so one who leaves cannot strand the orders they approved."""
-    return analytics.sap_status(analytics.load_orders(factory_id=_fid(user)))
+    so one who leaves cannot strand the orders they approved.
+
+    The dashboard asks for this on every visit, so it is counted in Firestore
+    rather than read from every order; the full read is the fallback."""
+    fid = _fid(user)
+    try:
+        return store.sap_status_counted(factory_id=fid)
+    except Exception:  # noqa: BLE001 - composite index missing
+        return analytics.sap_status(analytics.load_orders(factory_id=fid))
 
 
 @app.get("/api/export/batches")

@@ -648,6 +648,33 @@ def sap_pending_count(factory_id=None):
         return None
 
 
+def sap_status_counted(factory_id=None):
+    """Same answer as analytics.sap_status, without reading every order.
+
+    pending/exported come from counts.  oldest_pending is the earliest
+    document_date among approved orders not yet exported: walk approved orders
+    in date order and stop at the first one without an export mark, so the
+    reads are the exported orders older than it, not the whole factory.
+    Raises when an index is missing; the caller falls back to the full read.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    approved = base.where("status", "==", "approved")
+    total = _count(approved)
+    exported = _count(approved.where("exported_at", "!=", None))
+    pending = total - exported
+    oldest = None
+    if pending:
+        for d in approved.order_by("document_date").stream():
+            row = d.to_dict() or {}
+            date = (row.get("document_date") or "")[:10]
+            if date and not row.get("exported_at"):
+                oldest = date
+                break
+    return {"pending": pending, "exported": exported, "oldest_pending": oldest}
+
+
 def orders_for_export(factory_id=None, status=None):
     """Every order matching the filter, not just a page of them.
 

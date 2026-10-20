@@ -579,3 +579,31 @@ class TestCounts:
             out = store.status_counts(factory_id="f1")
         assert set(out) == set(store.ORDER_STATUSES)
         assert all(v == 7 for v in out.values())
+
+
+class TestSapStatusCounted:
+    @staticmethod
+    def _doc(date, exported=False):
+        d = MagicMock()
+        d.to_dict.return_value = {"document_date": date, "exported_at": "x" if exported else None}
+        return d
+
+    def _run(self, counts, docs):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=counts):
+            q = MagicMock(); mock_db().collection.return_value = q
+            q.where.return_value = q; q.order_by.return_value = q
+            q.stream.return_value = iter(docs)
+            return store.sap_status_counted(factory_id="f1"), q
+
+    def test_oldest_is_the_first_unexported_in_date_order(self):
+        docs = [self._doc(""), self._doc("2026-01-02", exported=True),
+                self._doc("2026-01-05"), self._doc("2026-02-01")]
+        out, q = self._run([10, 7], docs)
+        assert out == {"pending": 3, "exported": 7, "oldest_pending": "2026-01-05"}
+        q.order_by.assert_called_once_with("document_date")
+
+    def test_nothing_pending_reads_no_orders(self):
+        out, q = self._run([5, 5], [])
+        assert out == {"pending": 0, "exported": 5, "oldest_pending": None}
+        q.stream.assert_not_called()
