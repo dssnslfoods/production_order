@@ -787,6 +787,18 @@ class TestImageOptimization:
         result_img = PILImage.open(io.BytesIO(optimized))
         assert max(result_img.size) <= main.IMAGE_MAX_PIXELS
 
+    def test_optimize_keeps_a_phone_portrait_upright(self):
+        # A phone stores a portrait page as landscape pixels + EXIF "rotate 90° CW"
+        from PIL import Image as PILImage
+        img = PILImage.new("RGB", (4000, 3000), "white")
+        exif = img.getexif()
+        exif[274] = 6
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", exif=exif.tobytes())
+        optimized, _ = main._optimize_image(buf.getvalue(), "image/jpeg")
+        w, h = PILImage.open(io.BytesIO(optimized)).size
+        assert h > w
+
     def test_optimize_non_image_passthrough(self):
         raw = b"not an image"
         optimized, ct = main._optimize_image(raw, "application/pdf")

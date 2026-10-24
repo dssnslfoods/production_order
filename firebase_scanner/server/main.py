@@ -15,7 +15,7 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 import analytics
@@ -199,7 +199,10 @@ def _optimize_image(raw: bytes, content_type: str) -> tuple[bytes, str]:
     if not ct.startswith("image/") or ct == "image/gif":
         return raw, content_type
     try:
-        img = Image.open(io.BytesIO(raw))
+        # Phones save a portrait shot as landscape pixels plus an EXIF rotation
+        # tag.  Re-saving below drops the tag, so apply it first or the stored
+        # page ends up lying on its side.
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
         w, h = img.size
         if max(w, h) > IMAGE_MAX_PIXELS:
             ratio = IMAGE_MAX_PIXELS / max(w, h)
