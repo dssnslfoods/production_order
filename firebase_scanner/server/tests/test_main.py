@@ -1038,3 +1038,78 @@ class TestExportTracking:
             r = client.post("/api/export/batches/b1/undo")
             assert r.json()["cleared"] == 5
             assert st.log_activity.call_args[0][0] == "export_undo"
+
+
+# ---------------------------------------------------------------------------
+# Spent AI quota: stop the run, keep the files' retries, pause the scheduler
+# ---------------------------------------------------------------------------
+import datetime as _dt
+import threading as _threading
+
+_DAILY = Exception("429 RESOURCE_EXHAUSTED quotaId: GenerateRequestsPerDayPerProjectPerModel")
+
+
+class TestQuotaExhausted:
+    def _queue(self, n):
+        return [{"id": f"p{i}", "status": "pending", "filename": f"{i}.jpg",
+                 "storage_path": f"p/{i}"} for i in range(n)]
+
+    def test_manual_run_stops_at_the_first_quota_error(self):
+        with patch("main.store") as mock_store, \
+             patch("main._api_key", return_value="sk-key"), \
+             patch("main._prepare_images", return_value=([], None)), \
+             patch("main.extractor") as mock_ext:
+            mock_store.get_settings.return_value = {"provider": "gemini", "models": {"gemini": "m"}}
+            mock_store.list_pending.return_value = self._queue(3)
+            mock_ext.extract.side_effect = main.QuotaExhaustedError(_DAILY)
+            result = main._process_queue()
+        assert mock_ext.extract.call_count == 1
+        assert result["quota_exhausted"] is True
+        mock_store.fail_pending.assert_not_called()
+        mock_store.park_pending.assert_called_once()
+        mock_store.set_quota_block.assert_called_once()
+
+    def test_cron_skips_ai_while_paused(self, client, monkeypatch):
+        monkeypatch.setenv("CRON_SECRET", "s")
+        until = _dt.datetime(2026, 10, 25, 8, 5, tzinfo=_dt.timezone.utc)
+        with patch("main.store") as mock_store, \
+             patch("main._pull_drive", return_value={"pulled": 0}), \
+             patch("main._api_key", return_value="sk-key"), \
+             patch("main.extractor") as mock_ext:
+            mock_store.get_settings.return_value = {"provider": "gemini", "models": {"gemini": "m"}}
+            mock_store.get_quota_block.return_value = until
+            resp = client.post("/api/cron/process", headers={"x-cron-key": "s"})
+        assert resp.json()["quota_paused_until"] == until.isoformat()
+        mock_ext.extract.assert_not_called()
+        mock_store.list_pending.assert_not_called()
+
+    def test_worker_leaves_files_alone_once_halted(self):
+        halt = _threading.Event()
+        halt.set()
+        with patch("main.store") as mock_store:
+            item, outcome = main._process_one_pending(self._queue(1)[0], "gemini", "k", "m", halt)
+        assert outcome == "halted"
+        mock_store.download_bytes.assert_not_called()
+
+    def test_worker_raises_the_halt_on_quota(self):
+        halt = _threading.Event()
+        with patch("main.store"), \
+             patch("main._prepare_images", return_value=([], None)), \
+             patch("main.extractor") as mock_ext:
+            mock_ext.extract.side_effect = main.QuotaExhaustedError(_DAILY)
+            _, outcome = main._process_one_pending(self._queue(1)[0], "gemini", "k", "m", halt)
+        assert outcome == "quota"
+        assert halt.is_set()
+
+    def test_daily_quota_resumes_after_the_pacific_reset(self):
+        err = main.QuotaExhaustedError(_DAILY)
+        utc = _dt.timezone.utc
+        before = _dt.datetime(2026, 10, 24, 3, 0, tzinfo=utc)
+        after = _dt.datetime(2026, 10, 24, 10, 50, tzinfo=utc)
+        assert main._quota_resume_at(err, before) == _dt.datetime(2026, 10, 24, 8, 5, tzinfo=utc)
+        assert main._quota_resume_at(err, after) == _dt.datetime(2026, 10, 25, 8, 5, tzinfo=utc)
+
+    def test_spent_balance_is_rechecked_hourly(self):
+        err = main.QuotaExhaustedError(Exception("insufficient_quota"))
+        now = _dt.datetime(2026, 10, 24, 3, 0, tzinfo=_dt.timezone.utc)
+        assert main._quota_resume_at(err, now) == now + _dt.timedelta(hours=1)

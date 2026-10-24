@@ -899,6 +899,37 @@ def fail_pending(pid, err, permanent=False):
     return "failed"
 
 
+def park_pending(pid, err):
+    """Show why a file is waiting without spending one of its retries.
+
+    An exhausted AI quota says nothing about the file, so counting it would send
+    a readable form to the dead letter queue just for being in line that day."""
+    db().collection(PENDING).document(pid).update({
+        "status": "failed",
+        "error": str(err)[:500],
+    })
+    return "failed"
+
+
+def get_quota_block():
+    """The time AI calls may resume after a quota ran out, or None."""
+    doc = db().collection(SETTINGS).document("quota").get()
+    until = (doc.to_dict() or {}).get("blocked_until") if doc.exists else None
+    if until and until > datetime.datetime.now(datetime.timezone.utc):
+        return until
+    return None
+
+
+def set_quota_block(until, reason=""):
+    db().collection(SETTINGS).document("quota").set(
+        {"blocked_until": until, "reason": str(reason)[:500],
+         "set_at": firestore.SERVER_TIMESTAMP})
+
+
+def clear_quota_block():
+    db().collection(SETTINGS).document("quota").delete()
+
+
 def list_dead_letter(factory_id=None):
     q = db().collection(DEAD_LETTER)
     if factory_id:

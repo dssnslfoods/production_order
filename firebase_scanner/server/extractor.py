@@ -334,6 +334,26 @@ _TRANSIENT = ("429", "rate limit", "rate_limit", "quota", "resource_exhausted",
               "resourceexhausted", "500", "502", "503", "overloaded",
               "unavailable", "deadline", "timeout", "temporarily")
 
+# A per-minute limit clears within seconds, so it is worth the backoff.  A daily
+# limit (Gemini "PerDay" quotaId), an empty OpenAI plan or a spent Anthropic
+# credit balance does not: retrying only resends the image until the next reset.
+_QUOTA_EXHAUSTED = ("perday", "per day", "insufficient_quota", "credit balance", "billing")
+_PER_MINUTE = ("perminute", "per minute")
+
+
+class QuotaExhaustedError(RuntimeError):
+    """The provider refuses every call until its quota resets or is topped up."""
+
+    def __init__(self, cause):
+        super().__init__(f"quota exhausted: {cause}")
+        self.daily = any(k in str(cause).lower() for k in ("perday", "per day"))
+
+
+def quota_exhausted(exc):
+    msg = str(exc).lower()
+    return (any(k in msg for k in _QUOTA_EXHAUSTED)
+            and not any(k in msg for k in _PER_MINUTE))
+
 
 def _call_with_retry(provider, images, api_key, model, retries=4):
     """Retry on rate-limit / transient errors so large batches don't fail mid-run."""
@@ -341,6 +361,8 @@ def _call_with_retry(provider, images, api_key, model, retries=4):
         try:
             return _PROVIDERS[provider](images, api_key, model)
         except Exception as e:  # noqa: BLE001
+            if quota_exhausted(e):
+                raise QuotaExhaustedError(e) from e
             msg = str(e).lower()
             if attempt < retries and any(k in msg for k in _TRANSIENT):
                 time.sleep(min(30, 2 * (2 ** attempt)))  # 2,4,8,16,30s backoff
@@ -380,6 +402,8 @@ def chat(prompt, provider, api_key, model, max_tokens=1024, retries=2):
         try:
             return _TEXT_PROVIDERS[provider](prompt, api_key, model, max_tokens) or ""
         except Exception as e:  # noqa: BLE001
+            if quota_exhausted(e):
+                raise QuotaExhaustedError(e) from e
             if attempt < retries and any(k in str(e).lower() for k in _TRANSIENT):
                 time.sleep(min(20, 2 * (2 ** attempt)))
                 continue
@@ -436,7 +460,9 @@ def _detect_orientation(images, provider, api_key, model):
         from collections import Counter
         most = Counter(votes).most_common(1)[0][0]
         return most
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if quota_exhausted(e):
+            raise QuotaExhaustedError(e) from e
         return 0
 
 

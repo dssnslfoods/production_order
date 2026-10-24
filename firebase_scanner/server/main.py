@@ -5,6 +5,7 @@ saves the image to Cloud Storage and the structured record to Firestore →
 /api/export builds an .xlsx from Firestore on demand.
 """
 import concurrent.futures
+import datetime
 import io
 import logging
 import os
@@ -23,6 +24,7 @@ import auth
 from auth import require_role
 import excel_export
 import extractor
+from extractor import QuotaExhaustedError
 import firestore_store as store
 
 log = logging.getLogger(__name__)
@@ -103,11 +105,45 @@ _ERROR_MAP = [
 
 def _friendly_error(exc):
     """Convert a raw Python exception into a user-readable Thai message."""
+    if isinstance(exc, QuotaExhaustedError):
+        if exc.daily:
+            return ("โควต้า AI รายวันหมด — หยุดสแกนอัตโนมัติไว้ก่อน "
+                    "จะสแกนต่อเองหลังโควต้ารีเซ็ต (ประมาณ 15:00 น.)")
+        return ("โควต้า/เครดิต AI หมด — ตรวจสอบยอดใช้งานกับผู้ให้บริการ "
+                "ระบบจะลองใหม่ทุก 1 ชั่วโมง")
     msg = str(exc).lower()
     for keyword, friendly in _ERROR_MAP:
         if keyword.lower() in msg:
             return friendly
     return f"เกิดข้อผิดพลาด: {str(exc)[:150]}"
+
+
+# Gemini's daily quota resets at midnight Pacific: 08:00 UTC in winter, 07:00 in
+# summer.  Waiting until 08:05 is at most an hour late and needs no tz database.
+_DAILY_RESET_UTC = datetime.time(8, 5)
+_QUOTA_RECHECK = datetime.timedelta(hours=1)
+
+
+def _quota_resume_at(err, now=None):
+    """When the scheduler should next spend a call on a quota that ran out.
+
+    A spent balance has no reset time, so it is looked at again hourly in case
+    someone has topped it up."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if not err.daily:
+        return now + _QUOTA_RECHECK
+    reset = datetime.datetime.combine(now.date(), _DAILY_RESET_UTC,
+                                      tzinfo=datetime.timezone.utc)
+    return reset if reset > now else reset + datetime.timedelta(days=1)
+
+
+def _note_quota(pid, err):
+    """Keep the file's retries and pause the scheduler until the quota is back."""
+    store.park_pending(pid, _friendly_error(err))
+    try:
+        store.set_quota_block(_quota_resume_at(err), err)
+    except Exception:  # noqa: BLE001
+        log.warning("could not record quota pause", exc_info=True)
 
 
 def _api_key(provider):
@@ -394,6 +430,16 @@ def _process_queue(trigger="manual", factory_id=None):
                 result["waiting"] = result.get("waiting", 0) + 1
             else:
                 result["skipped"] = result.get("skipped", 0) + 1
+        except QuotaExhaustedError as e:
+            # Every file behind this one would be refused the same way.
+            _note_quota(p["id"], e)
+            item["status"] = "failed"
+            item["detail"] = _friendly_error(e)
+            result["failed"] += 1
+            result["processed"] += 1
+            result["items"].append(item)
+            result["quota_exhausted"] = True
+            break
         except Exception as e:  # noqa: BLE001
             outcome = store.fail_pending(p["id"], _friendly_error(e),
                                          permanent=isinstance(e, PageLockedError))
@@ -562,7 +608,12 @@ def process_one(pid: str, user=Depends(auth.verify_token)):
         if status == "success":
             store.log_activity("scan", user["email"], user["role"],
                                f"สแกน {p.get('filename')} → {detail}", factory_id=pfid)
+        # A read went through, so whatever quota paused the scheduler is back.
+        store.clear_quota_block()
         return {"status": status, "detail": detail}
+    except QuotaExhaustedError as e:
+        _note_quota(pid, e)
+        return {"status": "failed", "detail": _friendly_error(e)}
     except Exception as e:  # noqa: BLE001
         store.fail_pending(pid, _friendly_error(e), permanent=isinstance(e, PageLockedError))
         return {"status": "failed", "detail": _friendly_error(e)}
@@ -572,10 +623,15 @@ CRON_BATCH_SIZE = int(os.environ.get("CRON_BATCH_SIZE", "10"))
 CRON_WORKERS = int(os.environ.get("CRON_WORKERS", "5"))
 
 
-def _process_one_pending(p, provider, key, model):
-    """Process a single pending item. Thread-safe — used by parallel cron."""
+def _process_one_pending(p, provider, key, model, halt=None):
+    """Process a single pending item. Thread-safe — used by parallel cron.
+
+    `halt` is set once any worker finds the quota spent; files not yet started
+    are left untouched in the queue instead of each being refused in turn."""
     pfid = p.get("factory_id")
     item = {"file": p.get("filename"), "status": "", "detail": ""}
+    if halt is not None and halt.is_set():
+        return item, "halted"
     try:
         raw = store.download_bytes(p["storage_path"])
         images, _ai = _prepare_images(raw, p.get("content_type") or "", p.get("filename") or "")
@@ -584,6 +640,13 @@ def _process_one_pending(p, provider, key, model):
         item["status"] = status
         item["detail"] = detail
         return item, status
+    except QuotaExhaustedError as e:
+        if halt is not None:
+            halt.set()
+        _note_quota(p["id"], e)
+        item["status"] = "failed"
+        item["detail"] = _friendly_error(e)
+        return item, "quota"
     except Exception as e:  # noqa: BLE001
         outcome = store.fail_pending(p["id"], _friendly_error(e),
                                      permanent=isinstance(e, PageLockedError))
@@ -605,15 +668,29 @@ def cron_process(x_cron_key: str = Header(default="")):
     if not key:
         return {"error": f"ยังไม่ได้ตั้งค่า API key ของ {provider}", "processed": 0,
                 "drive_pulled": pulled.get("pulled", 0)}
+    try:
+        paused_until = store.get_quota_block()
+    except Exception:  # noqa: BLE001
+        paused_until = None
+    if paused_until:
+        # Runs every few minutes; without this each run resends the head of
+        # the queue only to hear the quota is still spent.
+        return {"processed": 0, "quota_paused_until": paused_until.isoformat(),
+                "drive_pulled": pulled.get("pulled", 0)}
     pending = [p for p in store.list_pending() if p.get("status") in ("pending", "failed")]
     batch = pending[:CRON_BATCH_SIZE]
     result = {"processed": 0, "succeeded": 0, "failed": 0, "dead": 0,
               "skipped": 0, "items": [], "queue_remaining": max(0, len(pending) - len(batch))}
     if batch:
+        halt = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=CRON_WORKERS) as pool:
-            futures = {pool.submit(_process_one_pending, p, provider, key, model): p for p in batch}
+            futures = {pool.submit(_process_one_pending, p, provider, key, model, halt): p
+                       for p in batch}
             for f in concurrent.futures.as_completed(futures):
                 item, outcome = f.result()
+                if outcome == "halted":
+                    result["queue_remaining"] += 1
+                    continue
                 result["items"].append(item)
                 result["processed"] += 1
                 if outcome == "success":
@@ -626,6 +703,8 @@ def cron_process(x_cron_key: str = Header(default="")):
                     result["dead"] += 1
                 else:
                     result["failed"] += 1
+                    if outcome == "quota":
+                        result["quota_exhausted"] = True
         try:
             store.log_run("schedule", result)
         except Exception:  # noqa: BLE001

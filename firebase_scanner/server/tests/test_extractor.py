@@ -457,3 +457,56 @@ class TestBatchDates:
 
     def test_a_batch_with_no_dates_is_dropped(self):
         assert self._batch(mfg_raw="", exp_raw="") is None
+
+
+# ---------------------------------------------------------------------------
+# Quota: a spent daily/billing quota is not retried, a per-minute limit is
+# ---------------------------------------------------------------------------
+GEMINI_DAILY = ("429 RESOURCE_EXHAUSTED. You exceeded your current quota, please check "
+                "your plan and billing details. quotaId: "
+                "GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+GEMINI_MINUTE = ("429 RESOURCE_EXHAUSTED. You exceeded your current quota, please check "
+                 "your plan and billing details. quotaId: "
+                 "GenerateRequestsPerMinutePerProjectPerModel-FreeTier")
+
+
+class TestQuota:
+    def _provider(self, monkeypatch, errors):
+        calls = []
+
+        def fake(images, key, model):
+            calls.append(1)
+            if errors:
+                raise errors.pop(0)
+            return '{"order_no": "1"}'
+
+        monkeypatch.setitem(extractor._PROVIDERS, "gemini", fake)
+        monkeypatch.setattr(extractor.time, "sleep", lambda s: None)
+        return calls
+
+    def test_daily_quota_is_not_retried(self, monkeypatch):
+        calls = self._provider(monkeypatch, [Exception(GEMINI_DAILY)] * 5)
+        with pytest.raises(extractor.QuotaExhaustedError) as e:
+            extractor._call_with_retry("gemini", [], "k", "m")
+        assert len(calls) == 1
+        assert e.value.daily
+
+    def test_per_minute_limit_is_retried(self, monkeypatch):
+        calls = self._provider(monkeypatch, [Exception(GEMINI_MINUTE)])
+        assert extractor._call_with_retry("gemini", [], "k", "m") == '{"order_no": "1"}'
+        assert len(calls) == 2
+
+    @pytest.mark.parametrize("msg", [
+        "Error code: 429 - {'error': {'code': 'insufficient_quota'}}",
+        "Your credit balance is too low to access the Anthropic API.",
+    ])
+    def test_spent_balance_is_not_daily(self, msg):
+        assert extractor.quota_exhausted(Exception(msg))
+        assert not extractor.QuotaExhaustedError(Exception(msg)).daily
+
+    def test_orientation_check_does_not_hide_quota(self, monkeypatch):
+        def boom(*a):
+            raise Exception(GEMINI_DAILY)
+        monkeypatch.setattr(extractor, "_detect_orientation_once", boom)
+        with pytest.raises(extractor.QuotaExhaustedError):
+            extractor._detect_orientation([], "gemini", "k", "m")

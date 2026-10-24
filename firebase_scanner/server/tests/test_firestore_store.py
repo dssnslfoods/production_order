@@ -607,3 +607,13 @@ class TestSapStatusCounted:
         out, q = self._run([5, 5], [])
         assert out == {"pending": 0, "exported": 5, "oldest_pending": None}
         q.stream.assert_not_called()
+
+
+class TestParkPending:
+    def test_keeps_the_retry_count(self):
+        with patch.object(store, "db") as mock_db:
+            ref = mock_db().collection().document()
+            assert store.park_pending("p1", "quota") == "failed"
+        fields = ref.update.call_args[0][0]
+        assert fields["status"] == "failed"
+        assert "retry_count" not in fields
