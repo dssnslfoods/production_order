@@ -1076,6 +1076,25 @@ def export_batch_undo(batch_id: str, user=Depends(admin_only)):
     return {"cleared": cleared}
 
 
+def _export_day(o, field):
+    """The YYYY-MM-DD an order is filtered on; scan times are read in Bangkok."""
+    v = o.get(field) or ""
+    if not v:
+        return ""
+    if field == "scanned_at" and "T" in v:
+        from datetime import datetime, timezone, timedelta
+        try:
+            dt = datetime.fromisoformat(v)
+            return dt.astimezone(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+        except Exception:  # noqa: BLE001
+            pass
+    return v[:10]
+
+
+def _export_field(field):
+    return field if field in ("document_date", "scanned_at") else "document_date"
+
+
 def _export_selection(from_date, to_date, field, status, only_new, export_factory, user):
     """The orders an export would contain, for both the file and its preview."""
     # A reviewer's export must not carry orders nobody has approved yet.
@@ -1089,23 +1108,9 @@ def _export_selection(from_date, to_date, field, status, only_new, export_factor
     data = store.orders_for_export(factory_id=fid, status=status)
     if only_new:
         data = [o for o in data if not o.get("exported_at")]
-    if field not in ("document_date", "scanned_at"):
-        field = "document_date"
+    field = _export_field(field)
     if from_date or to_date:
-        from datetime import datetime, timezone, timedelta
-        _bkk = timezone(timedelta(hours=7))
-
-        def datekey(o):
-            v = o.get(field) or ""
-            if not v:
-                return ""
-            if field == "scanned_at" and "T" in v:
-                try:
-                    dt = datetime.fromisoformat(v)
-                    return dt.astimezone(_bkk).strftime("%Y-%m-%d")
-                except Exception:  # noqa: BLE001
-                    pass
-            return v[:10]
+        datekey = lambda o: _export_day(o, field)  # noqa: E731
         data = [o for o in data if datekey(o)
                 and (not from_date or datekey(o) >= from_date)
                 and (not to_date or datekey(o) <= to_date)]
@@ -1124,9 +1129,20 @@ def export_preview(from_date: Optional[str] = None, to_date: Optional[str] = Non
     """
     data, _ = _export_selection(from_date, to_date, field, status, only_new,
                                 export_factory, user)
+    # Per day, so a range that quietly includes a whole day nobody has sent yet
+    # shows up before the file is made, not after it reaches SAP.
+    field = _export_field(field)
+    days = {}
+    for o in data:
+        day = _export_day(o, field)
+        d = days.setdefault(day, {"date": day or None, "orders": 0, "already_exported": 0})
+        d["orders"] += 1
+        if o.get("exported_at"):
+            d["already_exported"] += 1
     return {"orders": len(data),
             "rows": sum(len(o.get("lines") or []) or 1 for o in data),
-            "already_exported": sum(1 for o in data if o.get("exported_at"))}
+            "already_exported": sum(1 for o in data if o.get("exported_at")),
+            "by_date": [days[k] for k in sorted(days)]}
 
 
 @app.get("/api/export")

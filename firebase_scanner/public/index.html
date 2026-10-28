@@ -5372,9 +5372,21 @@ window.refreshExportPreview = debounce(async () => {
     const j = await r.json();
     if(!r.ok){ box.textContent = j.detail || "นับรายการไม่สำเร็จ"; return; }
     const dup = j.already_exported || 0;
+    // Per day: a catch-up range that also holds a whole day nobody has sent
+    // yet reads as "just the stragglers" from the total alone.
+    const days = j.by_date || [];
+    const dayLabel = d => d ? d.slice(8, 10) + "/" + d.slice(5, 7) + "/" + d.slice(0, 4) : "ไม่มีวันที่";
+    const breakdown = days.length > 1
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${days.map(d =>
+          `<span style="font-size:12px;padding:2px 8px;border-radius:6px;background:rgba(99,102,241,.08)">`
+          + `${esc(dayLabel(d.date))}: <b>${fmt(d.orders)}</b> ใบ`
+          + (d.already_exported ? ` <span style="color:#b45309">(เคยส่ง ${fmt(d.already_exported)})</span>` : "")
+          + `</span>`).join("")}</div>`
+      : "";
     box.innerHTML = j.orders
       ? `<b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถว`
         + (dup ? ` · <b style="color:#b45309">${fmt(dup)} ใบเคยส่ง SAP แล้ว</b>` : "")
+        + breakdown
       : "ไม่มีใบที่ตรงกับตัวกรอง";
     // Advice only: the checkbox stays exactly as the user left it.
     const warn = $("expDupWarn");

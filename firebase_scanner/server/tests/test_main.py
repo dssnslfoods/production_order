@@ -1026,6 +1026,21 @@ class TestExportTracking:
         assert r.json()["already_exported"] == 2
         st.mark_exported.assert_not_called()
 
+    def test_preview_breaks_the_count_down_by_day(self, client):
+        # A 14-15 catch-up that quietly holds all of the 14th must be visible
+        # before the file is made.
+        rows = [_order_row("a"), _order_row("b"), _order_row("c", exported=True)]
+        rows[0]["document_date"] = "2026-10-15"
+        rows[1]["document_date"] = rows[2]["document_date"] = "2026-10-14"
+        with patch("main.store") as st:
+            st.orders_for_export.return_value = rows
+            r = client.get("/api/export/preview?status=approved"
+                           "&from_date=2026-10-14&to_date=2026-10-15")
+        assert r.json()["by_date"] == [
+            {"date": "2026-10-14", "orders": 2, "already_exported": 1},
+            {"date": "2026-10-15", "orders": 1, "already_exported": 0},
+        ]
+
     def test_status_endpoint_is_counted_in_firestore(self, client):
         counted = {"pending": 3, "exported": 9, "oldest_pending": "2026-06-01"}
         with patch("main.store.sap_status_counted", return_value=counted) as sc, \
