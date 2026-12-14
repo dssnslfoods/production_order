@@ -456,13 +456,54 @@ class TestLegacySupervisorRole:
     def test_saved_supervisor_permissions_carry_over_to_approver(self):
         saved = {"role_permissions": {"super_admin": ["users"], "admin": ["users"],
                                       "supervisor": ["orders", "approve"], "staff": []},
-                 "perm_version": 4}
+                 "perm_version": store.PERM_VERSION}
         with patch.object(store, "get_settings", return_value=saved), \
              patch.object(store, "db"):
             perms = store.get_permissions()
         assert "supervisor" not in perms
         assert perms["approver"] == ["orders", "approve"]
         assert "confirm_review" in perms["reviewer"]
+
+    def test_v4_permissions_grant_move_status_to_approver(self):
+        saved = {"role_permissions": {"super_admin": ["users"], "admin": ["users"],
+                                      "approver": ["orders", "approve"],
+                                      "reviewer": ["orders"], "staff": []},
+                 "perm_version": 4}
+        with patch.object(store, "get_settings", return_value=saved), \
+             patch.object(store, "db"):
+            perms = store.get_permissions()
+        assert "move_status" in perms["approver"]
+        assert "move_status" not in perms["reviewer"]
+
+
+class TestOrdersForExport:
+    @staticmethod
+    def _doc(i, status):
+        d = MagicMock()
+        d.id = f"o{i}"
+        d.to_dict.return_value = {"status": status, "scanned_at": None}
+        return d
+
+    def test_streams_every_match_with_no_page_cap(self):
+        docs = [self._doc(i, "approved") for i in range(2500)]
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.stream.return_value = iter(docs)
+            out = store.orders_for_export(factory_id="f1", status="approved")
+        assert len(out) == 2500
+        q.limit.assert_not_called()
+        assert ("status", "==", "approved") in [c.args for c in q.where.call_args_list]
+
+    def test_status_all_is_not_pushed_into_the_query(self):
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.stream.return_value = iter([])
+            store.orders_for_export(factory_id="f1", status="all")
+        assert [c.args for c in q.where.call_args_list] == [("factory_id", "==", "f1")]
 
 
 class TestListOrdersStatusFilter:
@@ -473,7 +514,23 @@ class TestListOrdersStatusFilter:
         d.to_dict.return_value = {"status": status, "scanned_at": None}
         return d
 
-    def test_hidden_orders_do_not_shorten_the_page(self):
+    def test_firestore_filters_the_stages_instead_of_python(self):
+        docs = [self._doc(i, "pending_approval") for i in range(5, 9)]
+        with patch.object(store, "db") as mock_db:
+            q = MagicMock()
+            mock_db().collection.return_value = q
+            q.where.return_value = q
+            q.order_by.return_value = q
+            q.limit.return_value = q
+            q.stream.return_value = iter(docs)
+            out, cursor = store.list_orders(limit=3, statuses=("pending_approval",))
+        assert [o["id"] for o in out] == ["o5", "o6", "o7"]
+        assert cursor == "o7"
+        assert ("status", "in", ["pending_approval"]) in [c.args for c in q.where.call_args_list]
+        q.limit.assert_called_once_with(4)
+
+    def test_hidden_orders_do_not_shorten_the_page_without_the_index(self):
+        # No composite index yet: fall back to reading and skipping in Python.
         docs = [self._doc(i, "draft") for i in range(5)] + \
                [self._doc(i, "pending_approval") for i in range(5, 9)]
         with patch.object(store, "db") as mock_db:
@@ -481,11 +538,11 @@ class TestListOrdersStatusFilter:
             mock_db().collection.return_value = q
             q.where.return_value = q
             q.order_by.return_value = q
-            q.stream.return_value = iter(docs)
+            q.limit.return_value = q
+            q.stream.side_effect = [RuntimeError("needs index"), iter(docs)]
             out, cursor = store.list_orders(limit=3, statuses=("pending_approval",))
         assert [o["id"] for o in out] == ["o5", "o6", "o7"]
         assert cursor == "o7"
-        q.limit.assert_not_called()
 
 
 class TestFutureDocumentDate:
@@ -500,3 +557,63 @@ class TestFutureDocumentDate:
 
     def test_missing_date_is_not_flagged_here(self):
         assert store._review_reasons({"document_date": None, "lines": []}) == []
+
+
+class TestCounts:
+    def test_sap_pending_is_approved_minus_exported(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=[1420, 1050]):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            assert store.sap_pending_count(factory_id="f1") == 370
+
+    def test_sap_pending_is_none_without_the_index(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=Exception("needs index")):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            assert store.sap_pending_count(factory_id="f1") is None
+
+    def test_status_counts_covers_every_stage(self):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", return_value=7):
+            q = MagicMock(); mock_db().collection.return_value = q; q.where.return_value = q
+            out = store.status_counts(factory_id="f1")
+        assert set(out) == set(store.ORDER_STATUSES)
+        assert all(v == 7 for v in out.values())
+
+
+class TestSapStatusCounted:
+    @staticmethod
+    def _doc(date, exported=False):
+        d = MagicMock()
+        d.to_dict.return_value = {"document_date": date, "exported_at": "x" if exported else None}
+        return d
+
+    def _run(self, counts, docs):
+        with patch.object(store, "db") as mock_db, \
+             patch.object(store, "_count", side_effect=counts):
+            q = MagicMock(); mock_db().collection.return_value = q
+            q.where.return_value = q; q.order_by.return_value = q
+            q.stream.return_value = iter(docs)
+            return store.sap_status_counted(factory_id="f1"), q
+
+    def test_oldest_is_the_first_unexported_in_date_order(self):
+        docs = [self._doc(""), self._doc("2026-01-02", exported=True),
+                self._doc("2026-01-05"), self._doc("2026-02-01")]
+        out, q = self._run([10, 7], docs)
+        assert out == {"pending": 3, "exported": 7, "oldest_pending": "2026-01-05"}
+        q.order_by.assert_called_once_with("document_date")
+
+    def test_nothing_pending_reads_no_orders(self):
+        out, q = self._run([5, 5], [])
+        assert out == {"pending": 0, "exported": 5, "oldest_pending": None}
+        q.stream.assert_not_called()
+
+
+class TestParkPending:
+    def test_keeps_the_retry_count(self):
+        with patch.object(store, "db") as mock_db:
+            ref = mock_db().collection().document()
+            assert store.park_pending("p1", "quota") == "failed"
+        fields = ref.update.call_args[0][0]
+        assert fields["status"] == "failed"
+        assert "retry_count" not in fields

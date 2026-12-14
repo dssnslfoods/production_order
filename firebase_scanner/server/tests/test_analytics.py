@@ -7,6 +7,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -439,3 +440,62 @@ class TestWeekdayRanking(unittest.TestCase):
         monday = next(d for d in p["days"] if d["weekday"] == 0)
         self.assertEqual(monday["hours"], 20.0)
         self.assertEqual(monday["avg_hours_per_day"], 10.0)
+
+
+class TestSapStatus:
+    def test_counts_pending_exported_and_oldest(self):
+        orders = [
+            {"status": "approved", "document_date": "2026-07-05"},
+            {"status": "approved", "document_date": "2026-06-01"},
+            {"status": "approved", "document_date": "2026-05-01",
+             "exported_at": "2026-07-02T10:00:00"},
+            {"status": "draft", "document_date": "2026-01-01"},
+        ]
+        assert analytics.sap_status(orders) == {
+            "pending": 2, "exported": 1, "oldest_pending": "2026-06-01"}
+
+    def test_approved_by_narrows_the_count(self):
+        orders = [{"status": "approved", "approved_by": "a@x", "document_date": "2026-07-01"},
+                  {"status": "approved", "approved_by": "b@x", "document_date": "2026-07-01"}]
+        assert analytics.sap_status(orders, approved_by="a@x")["pending"] == 1
+
+
+class TestOrderCacheScope:
+    def test_each_factory_keeps_its_own_entry_and_a_write_drops_both(self):
+        analytics.invalidate_cache()
+        with patch.object(analytics.store, "list_orders",
+                          side_effect=[([{"id": "f1"}], None), ([{"id": "f2"}], None)]) as ls:
+            assert analytics.load_orders(factory_id="f1") == [{"id": "f1"}]
+            assert analytics.load_orders(factory_id="f2") == [{"id": "f2"}]
+            assert analytics.load_orders(factory_id="f1") == [{"id": "f1"}]   # cached
+            assert ls.call_count == 2
+        analytics.invalidate_cache()
+        with patch.object(analytics.store, "list_orders",
+                          return_value=([{"id": "fresh"}], None)) as ls:
+            assert analytics.load_orders(factory_id="f1") == [{"id": "fresh"}]
+            assert ls.call_count == 1
+
+
+class TestDashboardStats:
+    def setup_method(self):
+        analytics._stats_cache.clear()
+
+    def test_recomputed_only_after_fifteen_minutes(self):
+        rows = [{"scanned_by": "a@x", "status": "approved", "lines": []},
+                {"scanned_by": "a@x", "status": "draft", "lines": []},
+                {"scanned_by": None, "status": "draft", "lines": []}]
+        with patch.object(analytics, "load_orders", return_value=rows) as load:
+            first = analytics.dashboard_stats(factory_id="f1", now=1000)
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 899)
+            assert load.call_count == 1
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 900)
+            assert load.call_count == 2
+        assert first["uploaders"] == [{"email": "a@x", "count": 2}, {"email": "ระบบ", "count": 1}]
+        assert first["computed_at"].startswith("1970-01-01T00:16:40")
+
+    def test_a_write_does_not_clear_it(self):
+        with patch.object(analytics, "load_orders", return_value=[]) as load:
+            analytics.dashboard_stats(factory_id="f1", now=0)
+            analytics.invalidate_cache()
+            analytics.dashboard_stats(factory_id="f1", now=10)
+        assert load.call_count == 1

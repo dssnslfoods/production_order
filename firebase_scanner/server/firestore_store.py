@@ -22,12 +22,12 @@ DEFAULT_PERMISSIONS = {
     "super_admin": ["dashboard", "scan", "orders", "ask", "forecast", "health",
                     "users", "activity", "settings", "approve", "delete",
                     "export", "factories", "confirm_review", "return_to_review",
-                    "edit_order"],
+                    "edit_order", "move_status"],
     "admin": ["dashboard", "scan", "orders", "ask", "forecast", "health",
               "users", "activity", "settings", "approve", "delete", "export",
-              "confirm_review", "return_to_review", "edit_order"],
+              "confirm_review", "return_to_review", "edit_order", "move_status"],
     "approver": ["dashboard", "scan", "orders", "ask", "forecast", "health",
-                 "activity", "approve", "return_to_review", "export"],
+                 "activity", "approve", "return_to_review", "move_status", "export"],
     "reviewer": ["dashboard", "scan", "orders", "ask", "forecast", "health",
                  "activity", "confirm_review", "edit_order", "export"],
     "staff": ["dashboard", "scan", "orders", "ask", "forecast", "health",
@@ -37,9 +37,10 @@ DEFAULT_PERMISSIONS = {
 # Bump when a release adds permissions.  Roles saved before that release have
 # no opinion about the new keys, so they are granted the default rather than
 # silently losing a page that used to be open to everyone.
-PERM_VERSION = 4
+PERM_VERSION = 5
 _NEW_BY_VERSION = {2: ["ask", "forecast", "health"], 3: ["factories"],
-                   4: ["confirm_review", "return_to_review", "edit_order"]}
+                   4: ["confirm_review", "return_to_review", "edit_order"],
+                   5: ["move_status"]}
 
 # Users and saved permission tables written before the approver rename still
 # say "supervisor"; they are read as approver so nobody is locked out before
@@ -548,24 +549,42 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
     With `statuses`, other orders are skipped while still filling the page,
     so a run of hidden orders cannot make a page come back empty.
     """
-    q = db().collection(ORDERS)
-    if factory_id:
-        q = q.where("factory_id", "==", factory_id)
-    q = q.order_by("scanned_at", direction=firestore.Query.DESCENDING)
-    if cursor:
-        snap = db().collection(ORDERS).document(cursor).get()
-        if snap.exists:
-            q = q.start_after(snap)
-    if not statuses:
-        q = q.limit(limit + 1)
-    picked = []
-    for d in q.stream():
-        row = d.to_dict()
-        if statuses and row.get("status") not in statuses:
-            continue
-        picked.append((d, row))
-        if len(picked) > limit:
-            break
+    def build(filtered):
+        q = db().collection(ORDERS)
+        if factory_id:
+            q = q.where("factory_id", "==", factory_id)
+        # Firestore skipping the other stages costs one read per order returned;
+        # doing it here in Python costs one per order in the factory, which is
+        # how an approver's page came to read the whole collection.
+        if filtered:
+            q = q.where("status", "in", list(statuses))
+        q = q.order_by("scanned_at", direction=firestore.Query.DESCENDING)
+        if cursor:
+            snap = db().collection(ORDERS).document(cursor).get()
+            if snap.exists:
+                q = q.start_after(snap)
+        if filtered or not statuses:
+            q = q.limit(limit + 1)
+        return q
+
+    def collect(q, skip_in_python):
+        picked = []
+        for d in q.stream():
+            row = d.to_dict()
+            if skip_in_python and row.get("status") not in statuses:
+                continue
+            picked.append((d, row))
+            if len(picked) > limit:
+                break
+        return picked
+
+    if statuses:
+        try:
+            picked = collect(build(True), False)
+        except Exception:  # noqa: BLE001 - the composite index may be missing
+            picked = collect(build(False), True)
+    else:
+        picked = collect(build(False), False)
     has_more = len(picked) > limit
     picked = picked[:limit]
     out = []
@@ -576,6 +595,108 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
         out.append(row)
     next_cursor = picked[-1][0].id if has_more else None
     return out, next_cursor
+
+
+# The stages an order can be in, for counting.  "exported" is a historical
+# status from before the SAP hand-off became a flag on an approved order.
+ORDER_STATUSES = ("draft", "pending_review", "returned_to_review",
+                  "pending_approval", "approved", "exported")
+
+
+def _count(query):
+    """Server-side count: billed per 1000 index entries instead of per document."""
+    from google.cloud.firestore_v1.aggregation import AggregationQuery
+    return int(AggregationQuery(query).count(alias="n").get()[0][0].value)
+
+
+def status_counts(factory_id=None):
+    """How many orders sit in each stage, counted by Firestore.
+
+    The same numbers the workflow bar used to get by reading every order in the
+    factory; a count reads the index, not the documents.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    return {st: _count(base.where("status", "==", st)) for st in ORDER_STATUSES}
+
+
+def count_scanned_between(start, end, factory_id=None):
+    """Orders whose scanned_at falls in [start, end), counted by Firestore."""
+    q = db().collection(ORDERS)
+    if factory_id:
+        q = q.where("factory_id", "==", factory_id)
+    q = q.where("scanned_at", ">=", start).where("scanned_at", "<", end)
+    return _count(q)
+
+
+def sap_pending_count(factory_id=None):
+    """Approved orders with no export mark — None when it cannot be counted.
+
+    Counted as approved minus those carrying an exported_at, because Firestore
+    cannot match a field that was never written.  Needs the composite index in
+    firestore.indexes.json; without it this returns None and the caller falls
+    back to counting from the orders it already holds.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    approved = base.where("status", "==", "approved")
+    try:
+        return _count(approved) - _count(approved.where("exported_at", "!=", None))
+    except Exception:  # noqa: BLE001 - missing index, mainly
+        return None
+
+
+def sap_status_counted(factory_id=None):
+    """Same answer as analytics.sap_status, without reading every order.
+
+    pending/exported come from counts.  oldest_pending is the earliest
+    document_date among approved orders not yet exported: walk approved orders
+    in date order and stop at the first one without an export mark, so the
+    reads are the exported orders older than it, not the whole factory.
+    Raises when an index is missing; the caller falls back to the full read.
+    """
+    base = db().collection(ORDERS)
+    if factory_id:
+        base = base.where("factory_id", "==", factory_id)
+    approved = base.where("status", "==", "approved")
+    total = _count(approved)
+    exported = _count(approved.where("exported_at", "!=", None))
+    pending = total - exported
+    oldest = None
+    if pending:
+        for d in approved.order_by("document_date").stream():
+            row = d.to_dict() or {}
+            date = (row.get("document_date") or "")[:10]
+            if date and not row.get("exported_at"):
+                oldest = date
+                break
+    return {"pending": pending, "exported": exported, "oldest_pending": oldest}
+
+
+def orders_for_export(factory_id=None, status=None):
+    """Every order matching the filter, not just a page of them.
+
+    The export used to take the newest 2000 orders and filter those in Python,
+    so a factory past that many could never export its oldest ones.  Firestore
+    does the status filter here and the whole result is streamed.
+    """
+    q = db().collection(ORDERS)
+    if factory_id:
+        q = q.where("factory_id", "==", factory_id)
+    if status and status != "all":
+        q = q.where("status", "==", status)
+    out = []
+    for d in q.stream():
+        row = d.to_dict() or {}
+        row["id"] = d.id
+        ts = row.get("scanned_at")
+        row["scanned_at"] = ts.isoformat() if hasattr(ts, "isoformat") else None
+        out.append(row)
+    # Newest first, like the order list; orders with no scan time go last.
+    out.sort(key=lambda o: o.get("scanned_at") or "", reverse=True)
+    return out
 
 
 def get_order(order_id):
@@ -647,6 +768,17 @@ def return_order_to_review(order_id, user_email, reason):
         "returned_at": firestore.SERVER_TIMESTAMP,
     })
     return get_order(order_id)
+
+
+def move_order_status(order_id, status, user_email, reason):
+    """Put an order at any pre-approval stage by hand (e.g. undoing a wrong bulk move)."""
+    ref = db().collection(ORDERS).document(order_id)
+    ref.update({
+        "status": status,
+        "move_reason": reason,
+        "moved_by": user_email,
+        "moved_at": firestore.SERVER_TIMESTAMP,
+    })
 
 
 def submit_for_review(order_id, user_email):
@@ -765,6 +897,37 @@ def fail_pending(pid, err, permanent=False):
         "retry_count": retries,
     })
     return "failed"
+
+
+def park_pending(pid, err):
+    """Show why a file is waiting without spending one of its retries.
+
+    An exhausted AI quota says nothing about the file, so counting it would send
+    a readable form to the dead letter queue just for being in line that day."""
+    db().collection(PENDING).document(pid).update({
+        "status": "failed",
+        "error": str(err)[:500],
+    })
+    return "failed"
+
+
+def get_quota_block():
+    """The time AI calls may resume after a quota ran out, or None."""
+    doc = db().collection(SETTINGS).document("quota").get()
+    until = (doc.to_dict() or {}).get("blocked_until") if doc.exists else None
+    if until and until > datetime.datetime.now(datetime.timezone.utc):
+        return until
+    return None
+
+
+def set_quota_block(until, reason=""):
+    db().collection(SETTINGS).document("quota").set(
+        {"blocked_until": until, "reason": str(reason)[:500],
+         "set_at": firestore.SERVER_TIMESTAMP})
+
+
+def clear_quota_block():
+    db().collection(SETTINGS).document("quota").delete()
 
 
 def list_dead_letter(factory_id=None):
@@ -1154,28 +1317,6 @@ def mark_exported(order_ids, user_email, meta=None, factory_id=None):
         doc["factory_id"] = factory_id
     batch_ref.set(doc)
     return batch_ref.id
-
-
-def export_status(factory_id=None, approved_by=None):
-    """How many approved orders are still waiting to go into SAP."""
-    q = db().collection(ORDERS)
-    if factory_id:
-        q = q.where("factory_id", "==", factory_id)
-    pending, exported, oldest = 0, 0, None
-    for d in q.stream():
-        row = d.to_dict() or {}
-        if row.get("status") != "approved":
-            continue
-        if approved_by and row.get("approved_by") != approved_by:
-            continue
-        if row.get("exported_at"):
-            exported += 1
-        else:
-            pending += 1
-            date = (row.get("document_date") or "")[:10]
-            if date and (oldest is None or date < oldest):
-                oldest = date
-    return {"pending": pending, "exported": exported, "oldest_pending": oldest}
 
 
 def list_export_batches(limit=20, factory_id=None):

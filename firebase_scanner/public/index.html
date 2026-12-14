@@ -1161,6 +1161,7 @@
             <div class="phead"><span class="pico" style="background:rgba(129,140,248,.18);color:var(--indigo)"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span><h2>ผู้อัปโหลด</h2></div>
             <div id="uploadersChart" style="min-height:180px;display:flex;align-items:flex-end;gap:6px;padding:8px 0"></div>
             <div id="uploadersList" style="margin-top:12px"></div>
+            <div class="hint stats-at"></div>
           </div>
           <div class="card panel">
             <div class="phead"><span class="pico" style="background:rgba(16,185,129,.16);color:var(--emerald)"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></span><h2>การอนุมัติล่าสุด</h2></div>
@@ -1173,6 +1174,18 @@
           <div class="phead"><span class="pico" style="background:rgba(251,191,36,.16);color:var(--amber)"><svg viewBox="0 0 24 24"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg></span><h2>สัดส่วนวัตถุดิบที่ผิดจากมาตรฐาน</h2></div>
           <div id="varianceChart" style="min-height:260px;position:relative"></div>
           <div id="varianceEmpty" class="muted" style="text-align:center;padding:32px;display:none">ยังไม่มีข้อมูลเพียงพอ (ต้องมีวัตถุดิบปรากฏอย่างน้อย 5 ใบสั่งผลิต)</div>
+          <div class="hint stats-at"></div>
+        </div>
+
+        <!-- how to read this page: two panels are refreshed every 15 minutes (analytics.dashboard_stats) -->
+        <div class="card panel" style="margin-top:16px;background:rgba(99,102,241,.04)">
+          <div class="phead"><span class="pico" style="background:rgba(99,102,241,.12);color:var(--indigo)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></span><h2>หมายเหตุการอ่านแดชบอร์ด</h2></div>
+          <ul style="margin:4px 0 0;padding-left:20px;font-size:13px;line-height:1.8;color:var(--muted)">
+            <li><b>ข้อมูลล่าสุดทุกครั้งที่เปิดหน้า:</b> ยอดสแกนทั้งหมด, สแกนวันนี้, จำนวนตามสถานะ, ประวัติรอบสแกน และการอนุมัติล่าสุด</li>
+            <li><b>คำนวณใหม่ทุก 15 นาที:</b> "ผู้อัปโหลด" และ "สัดส่วนวัตถุดิบที่ผิดจากมาตรฐาน" — สองส่วนนี้ต้องประมวลผลจากใบสั่งผลิตทุกใบ จึงคำนวณเป็นรอบเพื่อลดภาระระบบ ใบที่เพิ่งสแกนหรือเพิ่งอนุมัติจะถูกนับในรอบถัดไป เวลาที่คำนวณล่าสุดแสดงไว้ใต้แต่ละส่วน</li>
+            <li><b>การนำไปใช้:</b> สองส่วนที่คำนวณทุก 15 นาทีเหมาะสำหรับดูแนวโน้ม เช่น วัตถุดิบตัวไหนเบิกเกินแผนเป็นประจำ หรือใครสแกนมากน้อย ไม่ควรใช้ตรวจใบที่เพิ่งทำเมื่อไม่กี่นาทีก่อน</li>
+            <li><b>ต้องการตัวเลขรายใบที่แน่นอน ณ ตอนนี้:</b> ดูที่หน้า "รายการ" หรือ Export Excel ซึ่งดึงข้อมูลล่าสุดเสมอ</li>
+          </ul>
         </div>
 
       </section>
@@ -1246,7 +1259,7 @@
         <div class="card panel">
           <div class="between" style="margin-bottom:16px">
             <div class="phead" style="margin:0"><span class="pico" style="background:rgba(52,211,153,.16);color:var(--emerald)"><svg viewBox="0 0 24 24"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="9" y1="16" x2="13" y2="16"/></svg></span><h2>รายการที่สแกนแล้ว</h2></div>
-            <button class="ghost sm" onclick="loadOrders();refreshWorkflowCounts()">รีเฟรช</button>
+            <button class="ghost sm" onclick="clearApiCache();loadOrders();refreshWorkflowCounts()">รีเฟรช</button>
           </div>
 
           <div id="returnedBanner" class="returned-banner hidden">
@@ -1306,7 +1319,18 @@
           <div id="batchBar" class="batch-bar hidden">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:var(--muted)"><input type="checkbox" id="selectAll" onchange="toggleSelectAll(this.checked)"> เลือกทั้งหมด</label>
             <span id="selectedCount" style="font-size:13px;font-weight:600;color:var(--indigo)"></span>
-            <button class="ghost sm" style="color:var(--red);border-color:rgba(239,68,68,.3)" onclick="deleteSelected()">ลบที่เลือก</button>
+            <button class="ghost sm hidden" id="selectAllFilteredBtn" onclick="selectAllFiltered()" style="width:auto"></button>
+            <span id="moveStatusBox" class="hidden" style="display:flex;align-items:center;gap:6px;margin-left:auto">
+              <select id="moveTarget" style="width:auto;padding:6px 10px;font-size:13px" title="ขั้นตอนปลายทาง">
+                <option value="">ย้ายไปขั้นตอน…</option>
+                <option value="draft">ร่าง</option>
+                <option value="pending_review">รอตรวจสอบ</option>
+                <option value="returned_to_review">ตีกลับ — รอแก้ไข</option>
+                <option value="pending_approval">รออนุมัติ</option>
+              </select>
+              <button class="ghost sm" onclick="moveSelected()" style="width:auto">ย้ายที่เลือก</button>
+            </span>
+            <button class="ghost sm hidden" id="deleteSelectedBtn" style="color:var(--red);border-color:rgba(239,68,68,.3)" onclick="deleteSelected()">ลบที่เลือก</button>
           </div>
           <div id="ordersList" class="list"><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
           <div id="paginationBar" class="paging"></div>
@@ -1509,9 +1533,12 @@
               <label class="l-confirm" style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
                 <input type="checkbox" id="expOnlyNew"> เฉพาะใบที่ยังไม่เคย Export
               </label>
+              <div id="expDupWarn" class="hidden" style="margin:6px 0 0 26px;font-size:12.5px;color:#b45309"></div>
             </div>
 
-            <div style="margin-top:24px;display:flex;gap:12px;align-items:center">
+            <div id="exportPreview" class="hint" style="margin-top:14px"></div>
+
+            <div style="margin-top:12px;display:flex;gap:12px;align-items:center">
               <button class="btn" style="max-width:240px" onclick="exportExcel()">
                 <span style="display:inline-flex;align-items:center;gap:8px"><svg style="width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Export เป็น Excel</span>
               </button>
@@ -1547,7 +1574,7 @@
         <div class="card panel">
           <div class="between" style="margin-bottom:16px">
             <div class="phead" style="margin:0"><span class="pico" style="background:rgba(16,185,129,.16);color:var(--emerald)"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg></span><h2>ประวัติการส่งเข้า SAP</h2></div>
-            <button class="ghost sm" onclick="loadExportBatches()">รีเฟรช</button>
+            <button class="ghost sm" onclick="clearApiCache();loadExportBatches()">รีเฟรช</button>
           </div>
           <div id="expHistory" class="scroll-x"><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div class="sk-row"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
         </div>
@@ -2096,7 +2123,7 @@
             <h4 style="margin:16px 0 8px;font-size:14px">5.1 อัปโหลดไฟล์เข้าคิว</h4>
             <table class="m-table">
               <tbody>
-                <tr><td style="width:160px"><b>ถ่ายด้วยกล้อง</b></td><td>เปิดกล้อง (webcam/มือถือ) ถ่ายเอกสารทีละแผ่น — ถ่ายได้หลายรูปต่อเนื่อง แต่ละรูปเข้าคิวทันที</td></tr>
+                <tr><td style="width:160px"><b>ถ่ายด้วยกล้อง</b></td><td>เปิดกล้อง (webcam/มือถือ) ถ่ายเอกสารทีละแผ่น — ถ่ายเสร็จจะขึ้นรูปให้ตรวจก่อน กด “ใช้รูปนี้” จึงส่งเข้าคิว หรือกด “ถ่ายใหม่” ถ้าเบลอหรือไม่ครบใบ ถ่ายต่อได้หลายรูป</td></tr>
                 <tr><td><b>เลือกไฟล์</b></td><td>เลือกไฟล์ภาพ (JPG, PNG, WebP) หรือ PDF จากเครื่อง — เลือกได้หลายไฟล์พร้อมกัน</td></tr>
                 <tr><td><b>Google Drive</b></td><td>ตั้งค่าโฟลเดอร์ Drive ที่หน้า "ตั้งค่า" → ระบบดึงไฟล์เข้าคิวอัตโนมัติทุกรอบสแกน</td></tr>
               </tbody>
@@ -2711,13 +2738,19 @@
         <button class="del" onclick="closeCamera()">✕</button>
       </div>
       <video id="camVideo" autoplay playsinline muted style="width:100%;border-radius:14px;background:#0f172a;aspect-ratio:4/3;object-fit:cover"></video>
+      <!-- the shot just taken, checked before it is queued for OCR -->
+      <img id="camPreview" class="hidden" alt="รูปที่เพิ่งถ่าย" style="width:100%;border-radius:14px;background:#0f172a;aspect-ratio:4/3;object-fit:contain;cursor:zoom-in" onclick="zoomShot()">
       <canvas id="camCanvas" class="hidden"></canvas>
       <div id="camCount" class="hint" style="text-align:center"></div>
-      <div class="row" style="margin-top:12px">
+      <div class="row" id="camLiveRow" style="margin-top:12px">
         <button class="btn" onclick="snapPhoto()">ถ่าย</button>
         <button class="ghost" onclick="closeCamera()">เสร็จสิ้น</button>
       </div>
-      <p class="hint" style="text-align:center">ถ่ายได้หลายรูปต่อเนื่อง แต่ละรูปเข้าคิวทันที · รองรับ webcam บน PC และกล้องมือถือ</p>
+      <div class="row hidden" id="camShotRow" style="margin-top:12px">
+        <button class="btn" id="camUseBtn" onclick="useShot()">✓ ใช้รูปนี้</button>
+        <button class="ghost" onclick="retakeShot()">↺ ถ่ายใหม่</button>
+      </div>
+      <p class="hint" id="camHint" style="text-align:center">ถ่ายได้หลายรูปต่อเนื่อง · รองรับ webcam บน PC และกล้องมือถือ</p>
     </div>
   </div>
 
@@ -2978,7 +3011,7 @@ window.showPage = (page) => {
   if(page==='ask') loadSuggestions();
   if(page==='forecast') loadForecast();
   if(page==='health') loadHealth();
-  if(page==='export'){ loadExportStatus(); loadExportBatches(); }
+  if(page==='export'){ loadExportStatus(); loadExportBatches(); bindExportPreview(); }
   if(page==='settings' && (currentRole === 'admin' || currentRole === 'super_admin')) loadFlushPreview();
 };
 
@@ -2988,17 +3021,55 @@ let currentRole = "staff";
 let currentPerms = [];
 let allPerms = {};
 
-function toast(m){ const t=$("toast"); t.textContent=m; t.classList.add("show");
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),3000); }
+function toast(m, ms=3000){ const t=$("toast"); t.textContent=m; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),ms); }
 
 async function token(){ return auth.currentUser ? await auth.currentUser.getIdToken() : null; }
+// Read-only endpoints the pages ask for over and over: opening the order list
+// re-reads /report and /export/status, and every action used to refetch both
+// plus the whole order list again.  Each of those reads thousands of documents
+// server-side, so the same answer is reused for a few seconds and simultaneous
+// callers share one request.  Anything that writes clears the lot, so a stale
+// number can never outlive the change that made it stale.
+const API_CACHE_TTL = {"/report": 60000, "/export/status": 60000,
+                       "/orders/counts": 60000,
+                       "/export/batches": 60000, "/orders": 30000,
+                       "/export/preview": 30000, "/factories": 300000};
+const _apiCache = new Map();
+function _cacheTtl(path){
+  const key = Object.keys(API_CACHE_TTL).find(k => path === k || path.startsWith(k + "?"));
+  return key ? API_CACHE_TTL[key] : 0;
+}
+// Also drops the order list kept between visits (loadOrders): after a write
+// that list is out of date, and keeping it is what left an approved order
+// showing as still waiting until the page was reloaded.
+window.clearApiCache = () => { _apiCache.clear(); ordersLoadedAt = 0; };
 async function api(path, opts={}){
+  const method = (opts.method || "GET").toUpperCase();
+  const ttl = method === "GET" && !opts.fresh ? _cacheTtl(path) : 0;
+  if(ttl){
+    const hit = _apiCache.get(path);
+    if(hit && Date.now() - hit.at < ttl){
+      try{ return (await hit.p).clone(); }catch(e){ _apiCache.delete(path); }
+    }
+  }
   const t = await token();
   const headers = Object.assign({Authorization:"Bearer "+t}, opts.headers||{});
   const ctrl = new AbortController();
   const ms = path.startsWith("/process") ? 300000 : 60000;
   const timer = setTimeout(() => ctrl.abort(), ms);
-  try{ return await fetch("/api"+path, Object.assign({}, opts, {headers, signal:ctrl.signal})); }
+  const p = fetch("/api"+path, Object.assign({}, opts, {headers, signal:ctrl.signal}));
+  if(ttl) _apiCache.set(path, {at: Date.now(), p});
+  try{
+    const r = await p;
+    // A write changes what every cached read would say; drop them all.
+    if(method !== "GET") clearApiCache();
+    if(ttl && !r.ok) _apiCache.delete(path);
+    return ttl ? r.clone() : r;
+  }catch(e){
+    _apiCache.delete(path);
+    throw e;
+  }
   finally{ clearTimeout(timer); }
 }
 
@@ -3484,7 +3555,7 @@ function renderOrderRow(o){
       ? '<span class="pill" style="font-size:10px;padding:2px 7px;background:rgba(245,158,11,.14);color:#b45309" title="อนุมัติแล้วแต่ยังไม่เคยอยู่ในไฟล์ Export">รอส่ง SAP</span>'
       : '';
   const borderClr = approved ? 'var(--emerald)' : returned ? 'var(--red)' : isDraft ? 'var(--indigo)' : 'var(--amber)';
-  const chk = hasPerm("delete") ? `<input type="checkbox" class="o-check" data-oid="${o.id}" data-label="${po.replace(/"/g,'')}" onchange="updateBatchBar()">` : '';
+  const chk = canBatch() ? `<input type="checkbox" class="o-check" data-oid="${o.id}" data-label="${po.replace(/"/g,'')}" onchange="updateBatchBar()">` : '';
   return `<div class="order orow" style="border-left-color:${borderClr}">${chk}<div class="obody"><b>${po} ${statusBadge} ${reviewBadge} ${pageBadge} ${sapBadge} <span class="muted" style="font-weight:400">${dt?' · '+dt:''} ${o.product_name?' · '+o.product_name:''}</span></b>
     <div class="meta">${fmtTs(o.scanned_at)}
     · ${(o.lines||[]).length} รายการ${planTag}${o.approved_by?' · อนุมัติโดย '+o.approved_by:''}</div>
@@ -3532,25 +3603,70 @@ function renderPage(){
   // batch bar
   const bar = $("batchBar");
   if(bar){
-    bar.classList.toggle("hidden", !hasPerm("delete") || !pageItems.length);
+    bar.classList.toggle("hidden", !canBatch() || !pageItems.length);
+    $("deleteSelectedBtn").classList.toggle("hidden", !hasPerm("delete"));
+    $("moveStatusBox").classList.toggle("hidden", !hasPerm("move_status"));
     $("selectAll").checked = false;
+    allFilteredSelected = false;
     updateBatchBar();
   }
 }
+function canBatch(){ return hasPerm("delete") || hasPerm("move_status"); }
+// Ticking "เลือกทั้งหมด" covers only the visible page; this flag extends the
+// selection to every order the current filter matched, across all pages.
+let allFilteredSelected = false;
 window.toggleSelectAll = (checked) => {
   document.querySelectorAll('#ordersList .o-check').forEach(cb => cb.checked = checked);
+  allFilteredSelected = false;
+  updateBatchBar();
+};
+window.selectAllFiltered = () => {
+  document.querySelectorAll('#ordersList .o-check').forEach(cb => cb.checked = true);
+  allFilteredSelected = true;
   updateBatchBar();
 };
 window.updateBatchBar = () => {
   const all = document.querySelectorAll('#ordersList .o-check');
   const checked = document.querySelectorAll('#ordersList .o-check:checked');
-  $("selectedCount").textContent = checked.length ? `เลือก ${checked.length} รายการ` : '';
-  $("selectAll").checked = all.length > 0 && checked.length === all.length;
+  if(checked.length < all.length) allFilteredSelected = false;
+  const pageAll = all.length > 0 && checked.length === all.length;
+  $("selectAll").checked = pageAll;
+  $("selectedCount").textContent = allFilteredSelected ? `เลือกทั้งหมด ${filteredOrders.length} รายการ (ทุกหน้า)`
+    : checked.length ? `เลือก ${checked.length} รายการ` : '';
+  const more = pageAll && !allFilteredSelected && filteredOrders.length > all.length;
+  const btn = $("selectAllFilteredBtn");
+  btn.classList.toggle("hidden", !more);
+  if(more) btn.textContent = `เลือกทั้งหมด ${filteredOrders.length} รายการที่กรองอยู่`;
+};
+function selectedOrders(){
+  if(allFilteredSelected)
+    return filteredOrders.map(o => ({ id: o.id, label: o.order_no || '' }));
+  return Array.from(document.querySelectorAll('#ordersList .o-check:checked'))
+    .map(cb => ({ id: cb.dataset.oid, label: cb.dataset.label }));
+}
+window.moveSelected = async () => {
+  const ids = selectedOrders();
+  if(!ids.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
+  const sel = $("moveTarget");
+  if(!sel.value){ toast("เลือกขั้นตอนปลายทางก่อน"); return; }
+  const target = sel.options[sel.selectedIndex].text;
+  const reason = (prompt(`ย้าย ${ids.length} รายการไปขั้นตอน "${target}"\nเหตุผล (จำเป็นต้องระบุ):`) || "").trim();
+  if(!reason){ toast("ต้องระบุเหตุผลในการย้ายขั้นตอน"); return; }
+  toast(`กำลังย้าย ${ids.length} รายการ…`);
+  try{
+    const r = await api("/orders/move-status", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ids: ids.map(i => i.id), status: sel.value, reason})});
+    const j = await r.json().catch(()=>({}));
+    if(r.ok){
+      toast(`ย้ายไป "${target}" สำเร็จ ${j.moved} รายการ` + (j.skipped ? ` · ข้าม ${j.skipped} (อนุมัติแล้ว/อยู่ขั้นนั้นอยู่แล้ว)` : ''));
+      sel.value = "";
+      loadOrders(); loadReport();
+    } else toast("ย้ายไม่สำเร็จ: "+(j.detail||""));
+  }catch(e){ toast("เชื่อมต่อไม่สำเร็จ"); }
 };
 window.deleteSelected = async () => {
-  const checked = document.querySelectorAll('#ordersList .o-check:checked');
-  if(!checked.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
-  const ids = Array.from(checked).map(cb => ({ id: cb.dataset.oid, label: cb.dataset.label }));
+  const ids = selectedOrders();
+  if(!ids.length){ toast("ยังไม่ได้เลือกรายการ"); return; }
   if(!confirm(`ลบ ${ids.length} รายการที่เลือก?\nการลบไม่สามารถย้อนกลับได้`)) return;
   let ok = 0, fail = 0;
   for(const item of ids){
@@ -3729,7 +3845,8 @@ window.ensureAllOrders = async () => {
 // the status filter.  A gate is clickable only if the user's role may see that
 // stage: applyRole already strips the filter options the server would not
 // return, so the bar follows the select instead of repeating the rules.
-// Counts come from /report (statuses) and /export/status (not yet in SAP).
+// Counts come from /orders/counts, which Firestore counts in the index; the
+// pages that read every order (/report, /export/status) are no longer involved.
 let wfCounts = null, wfSapPending = null;
 const WF_GATES = [
   {s:"draft", label:"ร่าง", who:"Staff ตรวจแล้วส่งตรวจ", tone:"var(--indigo)",
@@ -3794,21 +3911,33 @@ window.wfGo = (s) => {
   applyOrderFilters();
 };
 let wfFetching = null;
-window.refreshWorkflowCounts = () => wfFetching ||= Promise.all([
-  api("/report").then(r => r.json()).then(r => { wfCounts = r.status_counts || {}; }).catch(() => {}),
-  api("/export/status").then(r => r.json()).then(j => { wfSapPending = j.pending ?? null; }).catch(() => {}),
-]).then(renderWorkflowBar).finally(() => { wfFetching = null; });
+window.refreshWorkflowCounts = () => wfFetching ||= api("/orders/counts")
+  .then(r => r.json())
+  .then(j => { wfCounts = j.status_counts || {}; wfSapPending = j.sap_pending ?? null; })
+  .catch(() => {})
+  .then(renderWorkflowBar)
+  .finally(() => { wfFetching = null; });
 
 let ordersCursor = null;
+let ordersLoadedAt = 0;
 window.loadOrders = async (append, limit = 50) => {
   try{
     let url = "/orders?limit=" + limit;
     if(append && ordersCursor) url += "&cursor=" + encodeURIComponent(ordersCursor);
     const j = await (await api(url)).json();
     const items = j.orders||[];
-    ordersCursor = j.next_cursor || null;
-    if(append) allOrders = allOrders.concat(items);
-    else allOrders = items;
+    // Leaving the order list and coming back re-reads the first page; that must
+    // not throw away a full list already in hand, or filtering downloads all
+    // 2000+ orders again.  Only an unchanged list may be kept: every write and
+    // every refresh goes through clearApiCache, which zeroes ordersLoadedAt.
+    // Keeping does not extend the window - the list is at most 60s old.
+    const keepFuller = !append && allOrders.length > items.length
+      && Date.now() - ordersLoadedAt < 60000;
+    if(!keepFuller){
+      ordersCursor = j.next_cursor || null;
+      allOrders = append ? allOrders.concat(items) : items;
+      ordersLoadedAt = Date.now();
+    }
     applyOrderFilters();
     const lb = $("loadMoreBar");
     if(lb && !loadingAll) lb.innerHTML = ordersCursor
@@ -4436,7 +4565,7 @@ window.doFlush = async () => {
     $("flushConfirm").value = "";
     await loadFlushPreview();
     // Everything downstream reads from the collections that were just emptied.
-    ordersCursor = null; allOrders = []; fcData = null; hlData = null; wfCounts = null; wfSapPending = null;
+    ordersCursor = null; allOrders = []; ordersLoadedAt = 0; clearApiCache(); fcData = null; hlData = null; wfCounts = null; wfSapPending = null;
     loadOrders(); loadPending(); loadReport();
   }catch(e){ toast("ลบไม่สำเร็จ"); }
   finally{ btn.textContent = "ล้างข้อมูลถาวร"; flushGate(); }
@@ -4622,9 +4751,50 @@ function renderWeekday(p){
 }
 
 // ---- webcam capture (PC webcam + mobile camera) ----
-let camStream = null, camShots = 0;
+// Every shot is checked before it is queued: a blurred or half-cropped page
+// costs an OCR run and comes back as an order someone has to fix by hand.
+let camStream = null, camShots = 0, camShot = null;
+function camMode(mode){
+  const shot = mode === "shot";
+  $("camVideo").classList.toggle("hidden", shot);
+  $("camPreview").classList.toggle("hidden", !shot);
+  $("camLiveRow").classList.toggle("hidden", shot);
+  $("camShotRow").classList.toggle("hidden", !shot);
+  $("camHint").textContent = shot
+    ? "ตรวจว่าอ่านออกครบทั้งใบก่อนส่งเข้าคิว · แตะที่รูปเพื่อขยาย"
+    : "ถ่ายได้หลายรูปต่อเนื่อง · รองรับ webcam บน PC และกล้องมือถือ";
+}
+function dropShot(){
+  if(camShot) URL.revokeObjectURL(camShot.url);
+  camShot = null;
+  $("camPreview").removeAttribute("src");
+}
+window.retakeShot = () => { dropShot(); camMode("live"); };
+// The small preview is enough to spot a miss-framed page; this reads the text.
+// It shares the pending object URL, so closePreview must not revoke it.
+window.zoomShot = () => {
+  if(!camShot) return;
+  $("previewImg").onload = null;
+  $("previewImg").src = camShot.url;
+  $("previewModal").classList.remove("hidden");
+};
+window.useShot = async () => {
+  if(!camShot) return;
+  const btn = $("camUseBtn"), label = btn.textContent;
+  btn.disabled = true; btn.textContent = "กำลังส่งเข้าคิว…";
+  try{
+    const f = new File([camShot.blob], "webcam_"+Date.now()+".jpg", {type:"image/jpeg"});
+    await uploadToQueue([f]);
+    camShots++;
+    $("camCount").textContent = "ส่งเข้าคิวแล้ว "+camShots+" รูป";
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
+  dropShot(); camMode("live");
+};
 window.openCamera = async () => {
   camShots = 0; $("camCount").textContent = "";
+  dropShot(); camMode("live");
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ toast("เบราว์เซอร์นี้ไม่รองรับกล้อง"); return; }
   try{
     camStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"environment", width:{ideal:1920}, height:{ideal:1080} }, audio:false });
@@ -4639,12 +4809,15 @@ window.snapPhoto = () => {
   c.getContext("2d").drawImage(v, 0, 0);
   c.toBlob(blob => {
     if(!blob){ toast("ถ่ายไม่สำเร็จ"); return; }
-    const f = new File([blob], "webcam_"+Date.now()+".jpg", {type:"image/jpeg"});
-    uploadToQueue([f]);
-    camShots++; $("camCount").textContent = "ถ่ายแล้ว "+camShots+" รูป (เข้าคิวอัตโนมัติ)";
+    dropShot();
+    camShot = {blob, url: URL.createObjectURL(blob)};
+    $("camPreview").src = camShot.url;
+    camMode("shot");
   }, "image/jpeg", 0.92);
 };
 window.closeCamera = () => {
+  if(camShot && !confirm("รูปที่เพิ่งถ่ายยังไม่ได้ส่งเข้าคิว — ปิดกล้องแล้วรูปนี้จะหายไป\n\nกด OK = ทิ้งรูปแล้วปิด")) return;
+  dropShot(); camMode("live");
   if(camStream){ camStream.getTracks().forEach(t => t.stop()); camStream = null; }
   $("camVideo").srcObject = null;
   $("camModal").classList.add("hidden");
@@ -5168,7 +5341,7 @@ window.loadExportStatus = async () => {
                <div class="hero-sub">อนุมัติแล้วแต่ยังไม่เคยอยู่ในไฟล์ Export
                  ${j.oldest_pending ? ` · ค้างมาตั้งแต่ ${esc(j.oldest_pending)}` : ""}</div>
              </div>
-             <button class="btn sm" style="flex:none;width:auto" onclick="exportExcel(true)">Export เฉพาะที่ยังไม่ได้ส่ง</button>
+             <button class="btn sm" style="flex:none;width:auto" onclick="exportExcel(true)" title="เอาทุกใบที่ยังไม่ส่ง SAP โดยไม่สนใจช่วงวันที่ที่กรอกไว้ด้านล่าง">Export ทั้ง ${fmt(waiting)} ใบ (ไม่สนใจวันที่)</button>
            </div>
          </div>`
       : `<div class="viz" style="border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.06);margin:0">
@@ -5229,6 +5402,58 @@ window.undoExport = async (id, count) => {
   }catch(e){ toast("ยกเลิกไม่สำเร็จ"); }
 };
 
+// The count is what tells the user the filters really bit — without it a file
+// of 1,260 rows and one of 4,759 look equally like "everything".
+window.refreshExportPreview = debounce(async () => {
+  const box = $("exportPreview");
+  if(!box) return;
+  const p = new URLSearchParams();
+  if($("expFrom").value) p.set("from_date", $("expFrom").value);
+  if($("expTo").value) p.set("to_date", $("expTo").value);
+  p.set("field", $("expField").value);
+  const onlyNew = $("expOnlyNew")?.checked;
+  const st = onlyNew ? "approved" : $("expStatus").value;
+  if(st !== "all") p.set("status", st);
+  if(onlyNew) p.set("only_new", "true");
+  const ef = $("expFactory");
+  if(ef && ef.value) p.set("export_factory", ef.value);
+  try{
+    const r = await api("/export/preview?"+p.toString());
+    const j = await r.json();
+    if(!r.ok){ box.textContent = j.detail || "นับรายการไม่สำเร็จ"; return; }
+    const dup = j.already_exported || 0;
+    // Per day: a catch-up range that also holds a whole day nobody has sent
+    // yet reads as "just the stragglers" from the total alone.
+    const days = j.by_date || [];
+    const dayLabel = d => d ? d.slice(8, 10) + "/" + d.slice(5, 7) + "/" + d.slice(0, 4) : "ไม่มีวันที่";
+    const breakdown = days.length > 1
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${days.map(d =>
+          `<span style="font-size:12px;padding:2px 8px;border-radius:6px;background:rgba(99,102,241,.08)">`
+          + `${esc(dayLabel(d.date))}: <b>${fmt(d.orders)}</b> ใบ`
+          + (d.already_exported ? ` <span style="color:#b45309">(เคยส่ง ${fmt(d.already_exported)})</span>` : "")
+          + `</span>`).join("")}</div>`
+      : "";
+    box.innerHTML = j.orders
+      ? `<b>${fmt(j.orders)} ใบ</b> · ${fmt(j.rows)} แถว`
+        + (dup ? ` · <b style="color:#b45309">${fmt(dup)} ใบเคยส่ง SAP แล้ว</b>` : "")
+        + breakdown
+      : "ไม่มีใบที่ตรงกับตัวกรอง";
+    // Advice only: the checkbox stays exactly as the user left it.
+    const warn = $("expDupWarn");
+    if(warn){
+      const show = dup > 0 && !onlyNew;
+      warn.classList.toggle("hidden", !show);
+      if(show) warn.textContent = `⚠ ช่วงวันที่นี้มี ${fmt(dup)} ใบที่เคยส่ง SAP แล้ว — ติ๊กช่องนี้ถ้าไม่ต้องการให้ซ้ำ`;
+    }
+  }catch(e){ box.textContent = ""; }
+}, 250);
+window.bindExportPreview = () => {
+  ["expFrom","expTo","expField","expStatus","expOnlyNew","expFactory"].forEach(id => {
+    const el = $(id);
+    if(el && !el._prevBound){ el._prevBound = true; el.addEventListener("change", () => refreshExportPreview()); }
+  });
+  refreshExportPreview();
+};
 window.exportExcel = async (onlyNew) => {
   const p = new URLSearchParams();
   // The banner button takes every order still waiting for SAP, whatever its
@@ -5236,6 +5461,8 @@ window.exportExcel = async (onlyNew) => {
   // dropping the range there exported orders from outside the dates picked.
   const allPending = onlyNew === true;
   const useOnlyNew = allPending || $("expOnlyNew")?.checked;
+  if(allPending && ($("expFrom").value || $("expTo").value)
+     && !confirm("ปุ่มนี้จะเอาทุกใบที่ยังไม่ส่ง SAP โดยไม่สนใจช่วงวันที่ที่กรอกไว้\n\nถ้าต้องการเฉพาะช่วงวันที่นั้น ให้กดปุ่ม \"Export เป็น Excel\" ด้านล่างฟอร์มแทน\n\nต้องการ Export ทุกใบที่ยังไม่ส่งหรือไม่?")) return;
   if(!allPending){
     if($("expFrom").value) p.set("from_date", $("expFrom").value);
     if($("expTo").value) p.set("to_date", $("expTo").value);
@@ -5249,6 +5476,13 @@ window.exportExcel = async (onlyNew) => {
 
   const prog = $("exportProgress");
   prog.innerHTML = '<span class="spin"></span> กำลังสร้างไฟล์…';
+  // Asked before the export, because the export itself marks every order in
+  // the file as sent and the count would read zero afterwards.
+  let dupInFile = 0;
+  try{
+    const pv = await api("/export/preview?"+p.toString(), {fresh:true});
+    if(pv.ok) dupInFile = (await pv.json()).already_exported || 0;
+  }catch(e){}
   const r = await api("/export?"+p.toString());
   if(!r.ok){
     const err = await r.json().catch(()=>({}));
@@ -5266,10 +5500,14 @@ window.exportExcel = async (onlyNew) => {
   prog.textContent = "";
   // Only the admin-designated role's export counts as handed over to SAP (main.export).
   const sapRole = window._sapExportRole || "approver";
-  toast(currentRole === sapRole
+  toast((currentRole === sapRole
     ? "ดาวน์โหลดไฟล์แล้ว — ระบบบันทึกว่าใบเหล่านี้ส่งเข้า SAP แล้ว"
-    : `ดาวน์โหลดไฟล์แล้ว — ไม่นับเป็นการส่งเข้า SAP (นับเฉพาะ Export ของ ${ROLE_LABELS[sapRole]||sapRole})`);
-  loadExportStatus(); loadExportBatches(); loadOrders();
+    : `ดาวน์โหลดไฟล์แล้ว — ไม่นับเป็นการส่งเข้า SAP (นับเฉพาะ Export ของ ${ROLE_LABELS[sapRole]||sapRole})`)
+    + (dupInFile ? ` · ⚠ ในไฟล์นี้มี ${fmt(dupInFile)} ใบที่เคยส่ง SAP แล้ว` : ""),
+    dupInFile ? 10000 : 3000);
+  // The export is a GET but it marks orders as sent; cached counts are now wrong.
+  clearApiCache();
+  loadExportStatus(); loadExportBatches(); loadOrders(); refreshExportPreview();
 };
 
 // ---- user management (admin) ----
@@ -5479,6 +5717,7 @@ const PERM_ITEMS = [
   {key:"confirm_review",   label:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", group:"สิทธิ์การดำเนินการ"},
   {key:"approve",          label:"อนุมัติ record", group:"สิทธิ์การดำเนินการ"},
   {key:"return_to_review", label:"ตีกลับให้ตรวจสอบใหม่", group:"สิทธิ์การดำเนินการ"},
+  {key:"move_status",      label:"ย้ายขั้นตอน workflow (หลายรายการ)", group:"สิทธิ์การดำเนินการ"},
   {key:"edit_order",       label:"แก้ไขฉบับร่าง / ส่งตรวจสอบ", group:"สิทธิ์การดำเนินการ"},
   {key:"delete",           label:"ลบ record", group:"สิทธิ์การดำเนินการ"},
 ];
@@ -5560,7 +5799,7 @@ window.savePermissions = async () => {
 // ---- activity log ----
 const ACTION_LABELS = {
   scan:"สแกน", upload_queue:"อัปโหลด", approve:"อนุมัติ",
-  submit_review:"ส่งตรวจสอบ", confirm_review:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", return_to_review:"ตีกลับ",
+  submit_review:"ส่งตรวจสอบ", confirm_review:"ตรวจสอบแล้ว ส่งต่อไปอนุมัติ", return_to_review:"ตีกลับ", move_status:"ย้ายขั้นตอน",
   edit_order:"แก้ไข", delete_order:"ลบ", create_user:"สร้างผู้ใช้",
   change_role:"เปลี่ยน Role", delete_user:"ลบผู้ใช้", reset_password:"รีเซ็ตรหัสผ่าน",
 };
@@ -5776,6 +6015,14 @@ window.loadReport = async () => {
     } else {
       $("uploadersChart").innerHTML = '<span class="muted" style="margin:auto">ยังไม่มีข้อมูล</span>';
     }
+
+    // Uploaders and variance are recomputed at most every 15 min (main.report).
+    const at = r.stats_computed_at
+      ? new Date(r.stats_computed_at).toLocaleTimeString("th-TH",{timeZone:"Asia/Bangkok",hour:"2-digit",minute:"2-digit",hour12:false})
+      : "";
+    document.querySelectorAll("#page-dashboard .stats-at").forEach(el => {
+      el.textContent = at ? `คำนวณใหม่ทุก 15 นาที · ล่าสุด ${at} น.` : "";
+    });
 
     // approval activity
     const apps = r.approval_logs||[];

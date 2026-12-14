@@ -5,6 +5,7 @@ saves the image to Cloud Storage and the structured record to Firestore →
 /api/export builds an .xlsx from Firestore on demand.
 """
 import concurrent.futures
+import datetime
 import io
 import logging
 import os
@@ -14,7 +15,7 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 import analytics
@@ -23,6 +24,7 @@ import auth
 from auth import require_role
 import excel_export
 import extractor
+from extractor import QuotaExhaustedError
 import firestore_store as store
 
 log = logging.getLogger(__name__)
@@ -103,11 +105,45 @@ _ERROR_MAP = [
 
 def _friendly_error(exc):
     """Convert a raw Python exception into a user-readable Thai message."""
+    if isinstance(exc, QuotaExhaustedError):
+        if exc.daily:
+            return ("โควต้า AI รายวันหมด — หยุดสแกนอัตโนมัติไว้ก่อน "
+                    "จะสแกนต่อเองหลังโควต้ารีเซ็ต (ประมาณ 15:00 น.)")
+        return ("โควต้า/เครดิต AI หมด — ตรวจสอบยอดใช้งานกับผู้ให้บริการ "
+                "ระบบจะลองใหม่ทุก 1 ชั่วโมง")
     msg = str(exc).lower()
     for keyword, friendly in _ERROR_MAP:
         if keyword.lower() in msg:
             return friendly
     return f"เกิดข้อผิดพลาด: {str(exc)[:150]}"
+
+
+# Gemini's daily quota resets at midnight Pacific: 08:00 UTC in winter, 07:00 in
+# summer.  Waiting until 08:05 is at most an hour late and needs no tz database.
+_DAILY_RESET_UTC = datetime.time(8, 5)
+_QUOTA_RECHECK = datetime.timedelta(hours=1)
+
+
+def _quota_resume_at(err, now=None):
+    """When the scheduler should next spend a call on a quota that ran out.
+
+    A spent balance has no reset time, so it is looked at again hourly in case
+    someone has topped it up."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if not err.daily:
+        return now + _QUOTA_RECHECK
+    reset = datetime.datetime.combine(now.date(), _DAILY_RESET_UTC,
+                                      tzinfo=datetime.timezone.utc)
+    return reset if reset > now else reset + datetime.timedelta(days=1)
+
+
+def _note_quota(pid, err):
+    """Keep the file's retries and pause the scheduler until the quota is back."""
+    store.park_pending(pid, _friendly_error(err))
+    try:
+        store.set_quota_block(_quota_resume_at(err), err)
+    except Exception:  # noqa: BLE001
+        log.warning("could not record quota pause", exc_info=True)
 
 
 def _api_key(provider):
@@ -163,7 +199,10 @@ def _optimize_image(raw: bytes, content_type: str) -> tuple[bytes, str]:
     if not ct.startswith("image/") or ct == "image/gif":
         return raw, content_type
     try:
-        img = Image.open(io.BytesIO(raw))
+        # Phones save a portrait shot as landscape pixels plus an EXIF rotation
+        # tag.  Re-saving below drops the tag, so apply it first or the stored
+        # page ends up lying on its side.
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
         w, h = img.size
         if max(w, h) > IMAGE_MAX_PIXELS:
             ratio = IMAGE_MAX_PIXELS / max(w, h)
@@ -394,6 +433,16 @@ def _process_queue(trigger="manual", factory_id=None):
                 result["waiting"] = result.get("waiting", 0) + 1
             else:
                 result["skipped"] = result.get("skipped", 0) + 1
+        except QuotaExhaustedError as e:
+            # Every file behind this one would be refused the same way.
+            _note_quota(p["id"], e)
+            item["status"] = "failed"
+            item["detail"] = _friendly_error(e)
+            result["failed"] += 1
+            result["processed"] += 1
+            result["items"].append(item)
+            result["quota_exhausted"] = True
+            break
         except Exception as e:  # noqa: BLE001
             outcome = store.fail_pending(p["id"], _friendly_error(e),
                                          permanent=isinstance(e, PageLockedError))
@@ -562,7 +611,12 @@ def process_one(pid: str, user=Depends(auth.verify_token)):
         if status == "success":
             store.log_activity("scan", user["email"], user["role"],
                                f"สแกน {p.get('filename')} → {detail}", factory_id=pfid)
+        # A read went through, so whatever quota paused the scheduler is back.
+        store.clear_quota_block()
         return {"status": status, "detail": detail}
+    except QuotaExhaustedError as e:
+        _note_quota(pid, e)
+        return {"status": "failed", "detail": _friendly_error(e)}
     except Exception as e:  # noqa: BLE001
         store.fail_pending(pid, _friendly_error(e), permanent=isinstance(e, PageLockedError))
         return {"status": "failed", "detail": _friendly_error(e)}
@@ -572,10 +626,15 @@ CRON_BATCH_SIZE = int(os.environ.get("CRON_BATCH_SIZE", "10"))
 CRON_WORKERS = int(os.environ.get("CRON_WORKERS", "5"))
 
 
-def _process_one_pending(p, provider, key, model):
-    """Process a single pending item. Thread-safe — used by parallel cron."""
+def _process_one_pending(p, provider, key, model, halt=None):
+    """Process a single pending item. Thread-safe — used by parallel cron.
+
+    `halt` is set once any worker finds the quota spent; files not yet started
+    are left untouched in the queue instead of each being refused in turn."""
     pfid = p.get("factory_id")
     item = {"file": p.get("filename"), "status": "", "detail": ""}
+    if halt is not None and halt.is_set():
+        return item, "halted"
     try:
         raw = store.download_bytes(p["storage_path"])
         images, _ai = _prepare_images(raw, p.get("content_type") or "", p.get("filename") or "")
@@ -584,6 +643,13 @@ def _process_one_pending(p, provider, key, model):
         item["status"] = status
         item["detail"] = detail
         return item, status
+    except QuotaExhaustedError as e:
+        if halt is not None:
+            halt.set()
+        _note_quota(p["id"], e)
+        item["status"] = "failed"
+        item["detail"] = _friendly_error(e)
+        return item, "quota"
     except Exception as e:  # noqa: BLE001
         outcome = store.fail_pending(p["id"], _friendly_error(e),
                                      permanent=isinstance(e, PageLockedError))
@@ -605,15 +671,29 @@ def cron_process(x_cron_key: str = Header(default="")):
     if not key:
         return {"error": f"ยังไม่ได้ตั้งค่า API key ของ {provider}", "processed": 0,
                 "drive_pulled": pulled.get("pulled", 0)}
+    try:
+        paused_until = store.get_quota_block()
+    except Exception:  # noqa: BLE001
+        paused_until = None
+    if paused_until:
+        # Runs every few minutes; without this each run resends the head of
+        # the queue only to hear the quota is still spent.
+        return {"processed": 0, "quota_paused_until": paused_until.isoformat(),
+                "drive_pulled": pulled.get("pulled", 0)}
     pending = [p for p in store.list_pending() if p.get("status") in ("pending", "failed")]
     batch = pending[:CRON_BATCH_SIZE]
     result = {"processed": 0, "succeeded": 0, "failed": 0, "dead": 0,
               "skipped": 0, "items": [], "queue_remaining": max(0, len(pending) - len(batch))}
     if batch:
+        halt = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=CRON_WORKERS) as pool:
-            futures = {pool.submit(_process_one_pending, p, provider, key, model): p for p in batch}
+            futures = {pool.submit(_process_one_pending, p, provider, key, model, halt): p
+                       for p in batch}
             for f in concurrent.futures.as_completed(futures):
                 item, outcome = f.result()
+                if outcome == "halted":
+                    result["queue_remaining"] += 1
+                    continue
                 result["items"].append(item)
                 result["processed"] += 1
                 if outcome == "success":
@@ -626,6 +706,8 @@ def cron_process(x_cron_key: str = Header(default="")):
                     result["dead"] += 1
                 else:
                     result["failed"] += 1
+                    if outcome == "quota":
+                        result["quota_exhausted"] = True
         try:
             store.log_run("schedule", result)
         except Exception:  # noqa: BLE001
@@ -673,36 +755,35 @@ def set_schedule(body: ScheduleIn, user=Depends(admin_only)):
 @app.get("/api/report")
 def report(user=Depends(auth.verify_token)):
     import datetime
-    from collections import Counter
     fid = _fid(user)
-    orders, _ = store.list_orders(limit=2000, factory_id=fid)
-    today = datetime.datetime.utcnow().date().isoformat()
-    today_count = sum(1 for o in orders if (o.get("scanned_at") or "").startswith(today))
+    # Live, counted by Firestore: costs a few reads instead of every order.
+    day = datetime.datetime.now(datetime.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    try:
+        today_count = store.count_scanned_between(day, day + datetime.timedelta(days=1),
+                                                  factory_id=fid)
+    except Exception:  # noqa: BLE001 - composite index missing: count the old way
+        today = day.date().isoformat()
+        today_count = sum(1 for o in analytics.load_orders(factory_id=fid)
+                          if (o.get("scanned_at") or "").startswith(today))
+    status_counts = {k: v for k, v in store.status_counts(factory_id=fid).items() if v}
     runs = store.list_runs(limit=20, factory_id=fid)
     total_skipped = sum(r.get("skipped", 0) for r in runs)
-
-    upload_counter = Counter()
-    for o in orders:
-        by = o.get("scanned_by") or "ระบบ"
-        upload_counter[by] += 1
-    uploaders = [{"email": k, "count": v} for k, v in upload_counter.most_common(20)]
-
     approvals = store.list_activity(limit=50, factory_id=fid)
     approval_logs = [a for a in approvals if a.get("action") in ("approve", "bulk_approve")]
-
-    approved = [o for o in orders if o.get("status") == "approved"]
-    variance = analytics.plan_variance(approved)
-    status_counts = Counter(o.get("status") or "unknown" for o in orders)
+    # Need every document; refreshed at most every 15 minutes.
+    stats = analytics.dashboard_stats(factory_id=fid)
 
     return {
         "total_scanned": store.count_orders(factory_id=fid),
         "today_scanned": today_count,
         "total_skipped": total_skipped,
         "runs": runs,
-        "uploaders": uploaders,
+        "uploaders": stats["uploaders"],
         "approval_logs": approval_logs[:20],
-        "variance": variance,
-        "status_counts": dict(status_counts),
+        "variance": stats["variance"],
+        "stats_computed_at": stats["computed_at"],
+        "status_counts": status_counts,
     }
 
 
@@ -732,6 +813,21 @@ def orders(limit: int = 100, cursor: Optional[str] = None,
                                            factory_id=_fid(user),
                                            statuses=_visible_statuses(user))
     return {"orders": items, "next_cursor": next_cursor}
+
+
+@app.get("/api/orders/counts")
+def order_counts(user=Depends(auth.verify_token)):
+    """Stage counts for the workflow bar, without reading every order.
+
+    The bar used to take these from /report and /export/status, each of which
+    reads the factory's whole collection; these are counted in Firestore.
+    """
+    fid = _fid(user)
+    counts = store.status_counts(factory_id=fid)
+    pending = store.sap_pending_count(factory_id=fid)
+    if pending is None:
+        pending = analytics.sap_status(analytics.load_orders(factory_id=fid))["pending"]
+    return {"status_counts": counts, "sap_pending": pending}
 
 
 @app.get("/api/orders/{order_id}")
@@ -859,6 +955,51 @@ def order_return_to_review(order_id: str, body: ReturnToReviewIn,
     return result
 
 
+# Stages an order may be moved between by hand. Approved/exported orders are
+# out of reach: approval drops the source images and SAP may already have them.
+MOVABLE_STATUSES = ("draft", "pending_review", "returned_to_review", "pending_approval")
+STATUS_NAMES = {"draft": "ร่าง", "pending_review": "รอตรวจสอบ",
+                "returned_to_review": "ตีกลับ — รอแก้ไข", "pending_approval": "รออนุมัติ"}
+
+
+class MoveStatusIn(BaseModel):
+    ids: List[str]
+    status: str
+    reason: str
+
+
+@app.post("/api/orders/move-status")
+def orders_move_status(body: MoveStatusIn, user=Depends(_require_perm("move_status"))):
+    reason = (body.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="ต้องระบุเหตุผลในการย้ายขั้นตอน")
+    if body.status not in MOVABLE_STATUSES:
+        raise HTTPException(status_code=400, detail="ขั้นตอนปลายทางไม่ถูกต้อง")
+    if not body.ids or len(body.ids) > 2000:
+        raise HTTPException(status_code=400, detail="ต้องเลือก 1–2000 รายการ")
+    fid = _fid(user)
+
+    def move_one(oid):
+        o = store.get_order(oid)
+        if (not o or (fid and o.get("factory_id") != fid)
+                or o.get("status") not in MOVABLE_STATUSES or o.get("status") == body.status):
+            return False
+        store.move_order_status(oid, body.status, user["email"], reason)
+        store.log_activity("move_status", user["email"], user["role"],
+                           f"ย้ายขั้นตอน Order {o.get('order_no') or '-'}: "
+                           f"{STATUS_NAMES[o['status']]} → {STATUS_NAMES[body.status]}: {reason}",
+                           oid, factory_id=o.get("factory_id") or fid)
+        return True
+
+    # Hundreds of orders one round-trip at a time would outlast the request.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(move_one, dict.fromkeys(body.ids)))
+    moved = sum(results)
+    skipped = len(results) - moved
+    analytics.invalidate_cache()
+    return {"moved": moved, "skipped": skipped}
+
+
 class OrderIn(BaseModel):
     order_no: Optional[str] = None
     document_date: Optional[str] = None
@@ -909,8 +1050,15 @@ def export_status(user=Depends(auth.verify_token)):
     """How many approved orders have not yet been handed to SAP.
 
     Factory-wide for every role: any approver may hand over any approved order,
-    so one who leaves cannot strand the orders they approved."""
-    return store.export_status(factory_id=_fid(user))
+    so one who leaves cannot strand the orders they approved.
+
+    The dashboard asks for this on every visit, so it is counted in Firestore
+    rather than read from every order; the full read is the fallback."""
+    fid = _fid(user)
+    try:
+        return store.sap_status_counted(factory_id=fid)
+    except Exception:  # noqa: BLE001 - composite index missing
+        return analytics.sap_status(analytics.load_orders(factory_id=fid))
 
 
 @app.get("/api/export/batches")
@@ -928,13 +1076,27 @@ def export_batch_undo(batch_id: str, user=Depends(admin_only)):
     return {"cleared": cleared}
 
 
-@app.get("/api/export")
-def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
-          field: str = "document_date", status: str = "approved",
-          only_new: bool = False, mark: bool = True,
-          export_factory: Optional[str] = None,
-          user=Depends(auth.verify_token)):
-    from urllib.parse import quote
+def _export_day(o, field):
+    """The YYYY-MM-DD an order is filtered on; scan times are read in Bangkok."""
+    v = o.get(field) or ""
+    if not v:
+        return ""
+    if field == "scanned_at" and "T" in v:
+        from datetime import datetime, timezone, timedelta
+        try:
+            dt = datetime.fromisoformat(v)
+            return dt.astimezone(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+        except Exception:  # noqa: BLE001
+            pass
+    return v[:10]
+
+
+def _export_field(field):
+    return field if field in ("document_date", "scanned_at") else "document_date"
+
+
+def _export_selection(from_date, to_date, field, status, only_new, export_factory, user):
+    """The orders an export would contain, for both the file and its preview."""
     # A reviewer's export must not carry orders nobody has approved yet.
     if user["role"] == "reviewer" and status != "approved":
         raise HTTPException(status_code=403,
@@ -943,30 +1105,55 @@ def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
         fid = export_factory
     else:
         fid = _fid(user)
-    data, _ = store.list_orders(limit=2000, factory_id=fid)
-    if status and status != "all":
-        data = [o for o in data if o.get("status") == status]
+    data = store.orders_for_export(factory_id=fid, status=status)
     if only_new:
         data = [o for o in data if not o.get("exported_at")]
-    if field not in ("document_date", "scanned_at"):
-        field = "document_date"
+    field = _export_field(field)
     if from_date or to_date:
-        from datetime import datetime, timezone, timedelta
-        _bkk = timezone(timedelta(hours=7))
-        def datekey(o):
-            v = o.get(field) or ""
-            if not v:
-                return ""
-            if field == "scanned_at" and "T" in v:
-                try:
-                    dt = datetime.fromisoformat(v)
-                    return dt.astimezone(_bkk).strftime("%Y-%m-%d")
-                except Exception:
-                    pass
-            return v[:10]
+        datekey = lambda o: _export_day(o, field)  # noqa: E731
         data = [o for o in data if datekey(o)
                 and (not from_date or datekey(o) >= from_date)
                 and (not to_date or datekey(o) <= to_date)]
+    return data, fid
+
+
+@app.get("/api/export/preview")
+def export_preview(from_date: Optional[str] = None, to_date: Optional[str] = None,
+                   field: str = "document_date", status: str = "approved",
+                   only_new: bool = False, export_factory: Optional[str] = None,
+                   user=Depends(auth.verify_token)):
+    """How many orders (and Excel rows) the current filter would export.
+
+    already_exported counts the ones that have been in an SAP export before, so
+    the page can warn before a re-export puts them in front of SAP again.
+    """
+    data, _ = _export_selection(from_date, to_date, field, status, only_new,
+                                export_factory, user)
+    # Per day, so a range that quietly includes a whole day nobody has sent yet
+    # shows up before the file is made, not after it reaches SAP.
+    field = _export_field(field)
+    days = {}
+    for o in data:
+        day = _export_day(o, field)
+        d = days.setdefault(day, {"date": day or None, "orders": 0, "already_exported": 0})
+        d["orders"] += 1
+        if o.get("exported_at"):
+            d["already_exported"] += 1
+    return {"orders": len(data),
+            "rows": sum(len(o.get("lines") or []) or 1 for o in data),
+            "already_exported": sum(1 for o in data if o.get("exported_at")),
+            "by_date": [days[k] for k in sorted(days)]}
+
+
+@app.get("/api/export")
+def export(from_date: Optional[str] = None, to_date: Optional[str] = None,
+          field: str = "document_date", status: str = "approved",
+          only_new: bool = False, mark: bool = True,
+          export_factory: Optional[str] = None,
+          user=Depends(auth.verify_token)):
+    from urllib.parse import quote
+    data, fid = _export_selection(from_date, to_date, field, status, only_new,
+                                  export_factory, user)
     if not data:
         raise HTTPException(404, "ไม่พบรายการที่ตรงกับเงื่อนไข — ไม่มีอะไรให้ Export")
     xlsx = excel_export.build_workbook(data)

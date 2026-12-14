@@ -110,6 +110,42 @@ class TestOrders:
         assert len(resp.json()["orders"]) == 1
         assert resp.json()["next_cursor"] is None
 
+    def test_counts_come_from_firestore_not_a_full_read(self, client):
+        with patch("main.store") as mock_store:
+            mock_store.status_counts.return_value = {"draft": 2, "approved": 5}
+            mock_store.sap_pending_count.return_value = 3
+            resp = client.get("/api/orders/counts", headers={"Authorization": "Bearer test"})
+        assert resp.json() == {"status_counts": {"draft": 2, "approved": 5}, "sap_pending": 3}
+        assert mock_store.status_counts.call_args.kwargs["factory_id"] == "f1"
+        mock_store.list_orders.assert_not_called()
+
+    def test_counts_fall_back_when_the_index_is_missing(self, client):
+        rows = [{"status": "approved", "document_date": "2026-07-01"}]
+        with patch("main.store") as mock_store, \
+             patch("main.analytics.load_orders", return_value=rows):
+            mock_store.status_counts.return_value = {"approved": 1}
+            mock_store.sap_pending_count.return_value = None
+            resp = client.get("/api/orders/counts", headers={"Authorization": "Bearer test"})
+        assert resp.json()["sap_pending"] == 1
+
+    def test_report_counts_live_and_reads_orders_only_for_the_stats(self, client):
+        stats = {"uploaders": [{"email": "a@x", "count": 3}], "variance": {"ready": False},
+                 "computed_at": "2026-10-14T05:00:00+00:00"}
+        with patch("main.store") as mock_store, \
+             patch("main.analytics.dashboard_stats", return_value=stats) as ds:
+            mock_store.count_scanned_between.return_value = 4
+            mock_store.status_counts.return_value = {"draft": 2, "approved": 0}
+            mock_store.count_orders.return_value = 9
+            mock_store.list_runs.return_value = []
+            mock_store.list_activity.return_value = []
+            r = client.get("/api/report", headers={"Authorization": "Bearer test"}).json()
+        assert r["today_scanned"] == 4 and r["total_scanned"] == 9
+        assert r["status_counts"] == {"draft": 2}          # zero stages left out, as before
+        assert r["uploaders"] == stats["uploaders"]
+        assert r["stats_computed_at"] == stats["computed_at"]
+        assert ds.call_args.kwargs["factory_id"] == "f1"
+        mock_store.list_orders.assert_not_called()
+
     def test_get_order_not_found(self, client):
         with patch("main.store") as mock_store:
             mock_store.get_order.return_value = None
@@ -301,6 +337,46 @@ class TestOrders:
                                headers={"Authorization": "Bearer test"})
         assert resp.status_code == 400
 
+    def _move(self, client, orders, body, perms=("move_status",), role="approver"):
+        async def fake_verify(auth_header=""):
+            return _mock_user(role=role)
+        with patch("auth.verify_token", new=fake_verify), \
+             patch("main.store") as mock_store:
+            mock_store.get_permissions.return_value = {role: list(perms)}
+            mock_store.get_order.side_effect = lambda oid: orders.get(oid)
+            resp = client.post("/api/orders/move-status", json=body,
+                               headers={"Authorization": "Bearer test"})
+        return resp, mock_store
+
+    def test_move_status_moves_pre_approval_orders_only(self, client):
+        orders = {
+            "a": {"id": "a", "factory_id": "f1", "order_no": "A", "status": "pending_approval"},
+            "b": {"id": "b", "factory_id": "f1", "order_no": "B", "status": "approved"},
+            "c": {"id": "c", "factory_id": "f2", "order_no": "C", "status": "pending_approval"},
+            "d": {"id": "d", "factory_id": "f1", "order_no": "D", "status": "pending_review"},
+        }
+        resp, store = self._move(client, orders, {"ids": ["a", "b", "c", "d", "zz"],
+                                                  "status": "pending_review", "reason": "ผิด workflow"})
+        assert resp.status_code == 200
+        assert resp.json() == {"moved": 1, "skipped": 4}
+        store.move_order_status.assert_called_once_with("a", "pending_review",
+                                                        "test@test.com", "ผิด workflow")
+        assert store.log_activity.call_args[0][0] == "move_status"
+
+    def test_move_status_requires_reason(self, client):
+        resp, store = self._move(client, {}, {"ids": ["a"], "status": "pending_review", "reason": " "})
+        assert resp.status_code == 400
+        store.move_order_status.assert_not_called()
+
+    def test_move_status_rejects_approved_target(self, client):
+        resp, _ = self._move(client, {}, {"ids": ["a"], "status": "approved", "reason": "x"})
+        assert resp.status_code == 400
+
+    def test_move_status_requires_permission(self, client):
+        resp, _ = self._move(client, {}, {"ids": ["a"], "status": "pending_review", "reason": "x"},
+                             perms=(), role="reviewer")
+        assert resp.status_code == 403
+
     def _as(self, role, factory_id="f1"):
         async def fake_verify(authorization: str = ""):
             return {"uid": "u", "email": f"{role}@test.com", "role": role,
@@ -394,13 +470,13 @@ class TestExport:
     def test_export_filters_by_status(self, client):
         with patch("main.store") as mock_store, \
              patch("main.excel_export") as mock_excel:
-            mock_store.list_orders.return_value = (
-                [{"order_no": "A", "status": "approved", "lines": []},
-                 {"order_no": "B", "status": "pending_approval", "lines": []}], None
-            )
+            # The status filter now runs in Firestore, not in the endpoint.
+            mock_store.orders_for_export.return_value = [
+                {"order_no": "A", "status": "approved", "lines": []}]
             mock_excel.build_workbook.return_value = b"data"
             resp = client.get("/api/export?status=approved",
                               headers={"Authorization": "Bearer test"})
+        assert mock_store.orders_for_export.call_args.kwargs["status"] == "approved"
         call_args = mock_excel.build_workbook.call_args[0][0]
         assert len(call_args) == 1
         assert call_args[0]["order_no"] == "A"
@@ -408,12 +484,11 @@ class TestExport:
     def test_export_date_filter(self, client):
         with patch("main.store") as mock_store, \
              patch("main.excel_export") as mock_excel:
-            mock_store.list_orders.return_value = (
-                [{"order_no": "A", "status": "approved",
-                  "document_date": "2026-07-01", "lines": []},
-                 {"order_no": "B", "status": "approved",
-                  "document_date": "2026-06-15", "lines": []}], None
-            )
+            mock_store.orders_for_export.return_value = [
+                {"order_no": "A", "status": "approved",
+                 "document_date": "2026-07-01", "lines": []},
+                {"order_no": "B", "status": "approved",
+                 "document_date": "2026-06-15", "lines": []}]
             mock_excel.build_workbook.return_value = b"data"
             resp = client.get("/api/export?from_date=2026-07-01&status=approved",
                               headers={"Authorization": "Bearer test"})
@@ -606,7 +681,6 @@ class TestPagination:
                 resp = c.get(path)
             assert resp.status_code == 403
             mock_store.list_orders.assert_not_called()
-            mock_store.export_status.assert_not_called()
         finally:
             app.dependency_overrides.clear()
 
@@ -628,9 +702,11 @@ class TestPagination:
                 mock_store.get_permissions.return_value = {"reviewer": ["edit_order"]}
                 mock_store.list_orders.return_value = ([], None)
                 c.get("/api/orders")
+                mock_store.sap_status_counted.return_value = {"pending": 0, "exported": 0,
+                                                              "oldest_pending": None}
                 c.get("/api/export/status")
             assert mock_store.list_orders.call_args.kwargs["factory_id"] == "f2"
-            mock_store.export_status.assert_called_once_with(factory_id="f2")
+            assert mock_store.sap_status_counted.call_args.kwargs["factory_id"] == "f2"
         finally:
             app.dependency_overrides.clear()
 
@@ -710,6 +786,18 @@ class TestImageOptimization:
         assert ct == "image/jpeg"
         result_img = PILImage.open(io.BytesIO(optimized))
         assert max(result_img.size) <= main.IMAGE_MAX_PIXELS
+
+    def test_optimize_keeps_a_phone_portrait_upright(self):
+        # A phone stores a portrait page as landscape pixels + EXIF "rotate 90° CW"
+        from PIL import Image as PILImage
+        img = PILImage.new("RGB", (4000, 3000), "white")
+        exif = img.getexif()
+        exif[274] = 6
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", exif=exif.tobytes())
+        optimized, _ = main._optimize_image(buf.getvalue(), "image/jpeg")
+        w, h = PILImage.open(io.BytesIO(optimized)).size
+        assert h > w
 
     def test_optimize_non_image_passthrough(self):
         raw = b"not an image"
@@ -825,7 +913,8 @@ class TestExportTracking:
                 _order_row("c", status="draft")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch1"
             r = client.get("/api/export?status=all")
@@ -837,18 +926,19 @@ class TestExportTracking:
         rows = [_order_row("mine"), dict(_order_row("theirs"), approved_by="left@test.com")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch4"
             client.get("/api/export?only_new=true")
             assert st.mark_exported.call_args[0][0] == ["mine", "theirs"]
 
     def test_status_is_factory_wide_for_approver(self, client):
-        with patch("main.store") as st:
-            st.export_status.return_value = {"pending": 0, "exported": 0,
-                                             "oldest_pending": None}
-            client.get("/api/export/status")
-            assert "approved_by" not in st.export_status.call_args.kwargs
+        # Every approver sees every approved order, not only the ones they approved.
+        rows = [dict(_order_row("theirs"), approved_by="left@test.com")]
+        with patch("main.store.sap_status_counted", side_effect=Exception("no index")), \
+             patch("main.analytics.load_orders", return_value=rows):
+            assert client.get("/api/export/status").json()["pending"] == 1
 
     def test_batches_are_factory_wide_for_approver(self, client):
         with patch("main.store") as st:
@@ -878,7 +968,8 @@ class TestExportTracking:
         try:
             with patch("main.store") as st, patch("main.excel_export") as xl, \
                  patch("main.analytics"):
-                st.list_orders.return_value = ([_order_row("a"), _order_row("b", status="draft")], None)
+                st.orders_for_export.return_value = [_order_row("a")]
+                st.get_settings.return_value = {"sap_export_role": "approver"}
                 xl.build_workbook.return_value = b"xlsx"
                 r = TestClient(app).get("/api/export?status=approved")
                 assert r.status_code == 200
@@ -891,7 +982,8 @@ class TestExportTracking:
         rows = [_order_row("a", exported=True), _order_row("b")]
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = (rows, None)
+            st.orders_for_export.return_value = rows
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch2"
             client.get("/api/export?only_new=true")
@@ -908,7 +1000,8 @@ class TestExportTracking:
     def test_mark_false_downloads_without_marking(self, client):
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = ([_order_row("a")], None)
+            st.orders_for_export.return_value = [_order_row("a")]
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             r = client.get("/api/export?mark=false")
             assert r.status_code == 200
@@ -917,18 +1010,54 @@ class TestExportTracking:
     def test_export_is_logged(self, client):
         with patch("main.store") as st, patch("main.excel_export") as xl, \
              patch("main.analytics"):
-            st.list_orders.return_value = ([_order_row("a")], None)
+            st.orders_for_export.return_value = [_order_row("a")]
+            st.get_settings.return_value = {"sap_export_role": "approver"}
             xl.build_workbook.return_value = b"xlsx"
             st.mark_exported.return_value = "batch3"
             client.get("/api/export")
             assert st.log_activity.call_args[0][0] == "export"
 
-    def test_status_endpoint(self, client):
+    def test_preview_counts_orders_already_sent_to_sap(self, client):
+        rows = [_order_row("a"), _order_row("b", exported=True), _order_row("c", exported=True)]
         with patch("main.store") as st:
-            st.export_status.return_value = {"pending": 7, "exported": 100,
-                                             "oldest_pending": "2026-06-01"}
+            st.orders_for_export.return_value = rows
+            r = client.get("/api/export/preview?status=approved")
+        assert r.json()["orders"] == 3
+        assert r.json()["already_exported"] == 2
+        st.mark_exported.assert_not_called()
+
+    def test_preview_breaks_the_count_down_by_day(self, client):
+        # A 14-15 catch-up that quietly holds all of the 14th must be visible
+        # before the file is made.
+        rows = [_order_row("a"), _order_row("b"), _order_row("c", exported=True)]
+        rows[0]["document_date"] = "2026-10-15"
+        rows[1]["document_date"] = rows[2]["document_date"] = "2026-10-14"
+        with patch("main.store") as st:
+            st.orders_for_export.return_value = rows
+            r = client.get("/api/export/preview?status=approved"
+                           "&from_date=2026-10-14&to_date=2026-10-15")
+        assert r.json()["by_date"] == [
+            {"date": "2026-10-14", "orders": 2, "already_exported": 1},
+            {"date": "2026-10-15", "orders": 1, "already_exported": 0},
+        ]
+
+    def test_status_endpoint_is_counted_in_firestore(self, client):
+        counted = {"pending": 3, "exported": 9, "oldest_pending": "2026-06-01"}
+        with patch("main.store.sap_status_counted", return_value=counted) as sc, \
+             patch("main.analytics.load_orders") as load:
             r = client.get("/api/export/status")
-            assert r.json()["pending"] == 7
+        assert r.json() == counted
+        assert sc.call_args.kwargs["factory_id"] == "f1"
+        load.assert_not_called()
+
+    def test_status_endpoint_falls_back_to_the_full_read(self, client):
+        rows = [_order_row("a"), _order_row("b", exported=True)]
+        with patch("main.store.sap_status_counted", side_effect=Exception("needs index")), \
+             patch("main.analytics.load_orders", return_value=rows) as load:
+            r = client.get("/api/export/status")
+            assert r.json() == {"pending": 1, "exported": 1,
+                                "oldest_pending": "2026-07-01"}
+            assert load.call_args.kwargs["factory_id"] == "f1"
 
     def test_undo_restores_and_is_logged(self, client):
         with patch("main.store") as st:
@@ -936,3 +1065,78 @@ class TestExportTracking:
             r = client.post("/api/export/batches/b1/undo")
             assert r.json()["cleared"] == 5
             assert st.log_activity.call_args[0][0] == "export_undo"
+
+
+# ---------------------------------------------------------------------------
+# Spent AI quota: stop the run, keep the files' retries, pause the scheduler
+# ---------------------------------------------------------------------------
+import datetime as _dt
+import threading as _threading
+
+_DAILY = Exception("429 RESOURCE_EXHAUSTED quotaId: GenerateRequestsPerDayPerProjectPerModel")
+
+
+class TestQuotaExhausted:
+    def _queue(self, n):
+        return [{"id": f"p{i}", "status": "pending", "filename": f"{i}.jpg",
+                 "storage_path": f"p/{i}"} for i in range(n)]
+
+    def test_manual_run_stops_at_the_first_quota_error(self):
+        with patch("main.store") as mock_store, \
+             patch("main._api_key", return_value="sk-key"), \
+             patch("main._prepare_images", return_value=([], None)), \
+             patch("main.extractor") as mock_ext:
+            mock_store.get_settings.return_value = {"provider": "gemini", "models": {"gemini": "m"}}
+            mock_store.list_pending.return_value = self._queue(3)
+            mock_ext.extract.side_effect = main.QuotaExhaustedError(_DAILY)
+            result = main._process_queue()
+        assert mock_ext.extract.call_count == 1
+        assert result["quota_exhausted"] is True
+        mock_store.fail_pending.assert_not_called()
+        mock_store.park_pending.assert_called_once()
+        mock_store.set_quota_block.assert_called_once()
+
+    def test_cron_skips_ai_while_paused(self, client, monkeypatch):
+        monkeypatch.setenv("CRON_SECRET", "s")
+        until = _dt.datetime(2026, 10, 25, 8, 5, tzinfo=_dt.timezone.utc)
+        with patch("main.store") as mock_store, \
+             patch("main._pull_drive", return_value={"pulled": 0}), \
+             patch("main._api_key", return_value="sk-key"), \
+             patch("main.extractor") as mock_ext:
+            mock_store.get_settings.return_value = {"provider": "gemini", "models": {"gemini": "m"}}
+            mock_store.get_quota_block.return_value = until
+            resp = client.post("/api/cron/process", headers={"x-cron-key": "s"})
+        assert resp.json()["quota_paused_until"] == until.isoformat()
+        mock_ext.extract.assert_not_called()
+        mock_store.list_pending.assert_not_called()
+
+    def test_worker_leaves_files_alone_once_halted(self):
+        halt = _threading.Event()
+        halt.set()
+        with patch("main.store") as mock_store:
+            item, outcome = main._process_one_pending(self._queue(1)[0], "gemini", "k", "m", halt)
+        assert outcome == "halted"
+        mock_store.download_bytes.assert_not_called()
+
+    def test_worker_raises_the_halt_on_quota(self):
+        halt = _threading.Event()
+        with patch("main.store"), \
+             patch("main._prepare_images", return_value=([], None)), \
+             patch("main.extractor") as mock_ext:
+            mock_ext.extract.side_effect = main.QuotaExhaustedError(_DAILY)
+            _, outcome = main._process_one_pending(self._queue(1)[0], "gemini", "k", "m", halt)
+        assert outcome == "quota"
+        assert halt.is_set()
+
+    def test_daily_quota_resumes_after_the_pacific_reset(self):
+        err = main.QuotaExhaustedError(_DAILY)
+        utc = _dt.timezone.utc
+        before = _dt.datetime(2026, 10, 24, 3, 0, tzinfo=utc)
+        after = _dt.datetime(2026, 10, 24, 10, 50, tzinfo=utc)
+        assert main._quota_resume_at(err, before) == _dt.datetime(2026, 10, 24, 8, 5, tzinfo=utc)
+        assert main._quota_resume_at(err, after) == _dt.datetime(2026, 10, 25, 8, 5, tzinfo=utc)
+
+    def test_spent_balance_is_rechecked_hourly(self):
+        err = main.QuotaExhaustedError(Exception("insufficient_quota"))
+        now = _dt.datetime(2026, 10, 24, 3, 0, tzinfo=_dt.timezone.utc)
+        assert main._quota_resume_at(err, now) == now + _dt.timedelta(hours=1)
