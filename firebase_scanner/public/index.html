@@ -2123,7 +2123,7 @@
             <h4 style="margin:16px 0 8px;font-size:14px">5.1 อัปโหลดไฟล์เข้าคิว</h4>
             <table class="m-table">
               <tbody>
-                <tr><td style="width:160px"><b>ถ่ายด้วยกล้อง</b></td><td>เปิดกล้อง (webcam/มือถือ) ถ่ายเอกสารทีละแผ่น — ถ่ายได้หลายรูปต่อเนื่อง แต่ละรูปเข้าคิวทันที</td></tr>
+                <tr><td style="width:160px"><b>ถ่ายด้วยกล้อง</b></td><td>เปิดกล้อง (webcam/มือถือ) ถ่ายเอกสารทีละแผ่น — ถ่ายเสร็จจะขึ้นรูปให้ตรวจก่อน กด “ใช้รูปนี้” จึงส่งเข้าคิว หรือกด “ถ่ายใหม่” ถ้าเบลอหรือไม่ครบใบ ถ่ายต่อได้หลายรูป</td></tr>
                 <tr><td><b>เลือกไฟล์</b></td><td>เลือกไฟล์ภาพ (JPG, PNG, WebP) หรือ PDF จากเครื่อง — เลือกได้หลายไฟล์พร้อมกัน</td></tr>
                 <tr><td><b>Google Drive</b></td><td>ตั้งค่าโฟลเดอร์ Drive ที่หน้า "ตั้งค่า" → ระบบดึงไฟล์เข้าคิวอัตโนมัติทุกรอบสแกน</td></tr>
               </tbody>
@@ -2738,13 +2738,19 @@
         <button class="del" onclick="closeCamera()">✕</button>
       </div>
       <video id="camVideo" autoplay playsinline muted style="width:100%;border-radius:14px;background:#0f172a;aspect-ratio:4/3;object-fit:cover"></video>
+      <!-- the shot just taken, checked before it is queued for OCR -->
+      <img id="camPreview" class="hidden" alt="รูปที่เพิ่งถ่าย" style="width:100%;border-radius:14px;background:#0f172a;aspect-ratio:4/3;object-fit:contain;cursor:zoom-in" onclick="zoomShot()">
       <canvas id="camCanvas" class="hidden"></canvas>
       <div id="camCount" class="hint" style="text-align:center"></div>
-      <div class="row" style="margin-top:12px">
+      <div class="row" id="camLiveRow" style="margin-top:12px">
         <button class="btn" onclick="snapPhoto()">ถ่าย</button>
         <button class="ghost" onclick="closeCamera()">เสร็จสิ้น</button>
       </div>
-      <p class="hint" style="text-align:center">ถ่ายได้หลายรูปต่อเนื่อง แต่ละรูปเข้าคิวทันที · รองรับ webcam บน PC และกล้องมือถือ</p>
+      <div class="row hidden" id="camShotRow" style="margin-top:12px">
+        <button class="btn" id="camUseBtn" onclick="useShot()">✓ ใช้รูปนี้</button>
+        <button class="ghost" onclick="retakeShot()">↺ ถ่ายใหม่</button>
+      </div>
+      <p class="hint" id="camHint" style="text-align:center">ถ่ายได้หลายรูปต่อเนื่อง · รองรับ webcam บน PC และกล้องมือถือ</p>
     </div>
   </div>
 
@@ -4745,9 +4751,50 @@ function renderWeekday(p){
 }
 
 // ---- webcam capture (PC webcam + mobile camera) ----
-let camStream = null, camShots = 0;
+// Every shot is checked before it is queued: a blurred or half-cropped page
+// costs an OCR run and comes back as an order someone has to fix by hand.
+let camStream = null, camShots = 0, camShot = null;
+function camMode(mode){
+  const shot = mode === "shot";
+  $("camVideo").classList.toggle("hidden", shot);
+  $("camPreview").classList.toggle("hidden", !shot);
+  $("camLiveRow").classList.toggle("hidden", shot);
+  $("camShotRow").classList.toggle("hidden", !shot);
+  $("camHint").textContent = shot
+    ? "ตรวจว่าอ่านออกครบทั้งใบก่อนส่งเข้าคิว · แตะที่รูปเพื่อขยาย"
+    : "ถ่ายได้หลายรูปต่อเนื่อง · รองรับ webcam บน PC และกล้องมือถือ";
+}
+function dropShot(){
+  if(camShot) URL.revokeObjectURL(camShot.url);
+  camShot = null;
+  $("camPreview").removeAttribute("src");
+}
+window.retakeShot = () => { dropShot(); camMode("live"); };
+// The small preview is enough to spot a miss-framed page; this reads the text.
+// It shares the pending object URL, so closePreview must not revoke it.
+window.zoomShot = () => {
+  if(!camShot) return;
+  $("previewImg").onload = null;
+  $("previewImg").src = camShot.url;
+  $("previewModal").classList.remove("hidden");
+};
+window.useShot = async () => {
+  if(!camShot) return;
+  const btn = $("camUseBtn"), label = btn.textContent;
+  btn.disabled = true; btn.textContent = "กำลังส่งเข้าคิว…";
+  try{
+    const f = new File([camShot.blob], "webcam_"+Date.now()+".jpg", {type:"image/jpeg"});
+    await uploadToQueue([f]);
+    camShots++;
+    $("camCount").textContent = "ส่งเข้าคิวแล้ว "+camShots+" รูป";
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
+  dropShot(); camMode("live");
+};
 window.openCamera = async () => {
   camShots = 0; $("camCount").textContent = "";
+  dropShot(); camMode("live");
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ toast("เบราว์เซอร์นี้ไม่รองรับกล้อง"); return; }
   try{
     camStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"environment", width:{ideal:1920}, height:{ideal:1080} }, audio:false });
@@ -4762,12 +4809,15 @@ window.snapPhoto = () => {
   c.getContext("2d").drawImage(v, 0, 0);
   c.toBlob(blob => {
     if(!blob){ toast("ถ่ายไม่สำเร็จ"); return; }
-    const f = new File([blob], "webcam_"+Date.now()+".jpg", {type:"image/jpeg"});
-    uploadToQueue([f]);
-    camShots++; $("camCount").textContent = "ถ่ายแล้ว "+camShots+" รูป (เข้าคิวอัตโนมัติ)";
+    dropShot();
+    camShot = {blob, url: URL.createObjectURL(blob)};
+    $("camPreview").src = camShot.url;
+    camMode("shot");
   }, "image/jpeg", 0.92);
 };
 window.closeCamera = () => {
+  if(camShot && !confirm("รูปที่เพิ่งถ่ายยังไม่ได้ส่งเข้าคิว — ปิดกล้องแล้วรูปนี้จะหายไป\n\nกด OK = ทิ้งรูปแล้วปิด")) return;
+  dropShot(); camMode("live");
   if(camStream){ camStream.getTracks().forEach(t => t.stop()); camStream = null; }
   $("camVideo").srcObject = null;
   $("camModal").classList.add("hidden");
