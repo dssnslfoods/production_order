@@ -1232,6 +1232,10 @@ def ask_suggestions(user=Depends(_require_perm("ask"))):
 
 @app.post("/api/ask")
 def ask(body: AskIn, user=Depends(_require_perm("ask"))):
+    # Only the asker's own factory: the answer, the material names shown to the
+    # model and the cached reply all come from that factory's orders.  Worked
+    # out before the try below, so a user with no factory gets its 403.
+    fid = _fid(user)
     settings = store.get_settings()
     provider = settings["provider"]
     key = _api_key(provider)
@@ -1239,7 +1243,7 @@ def ask(body: AskIn, user=Depends(_require_perm("ask"))):
         raise HTTPException(400, "ยังไม่ได้ตั้งค่า API Key — กรุณาตั้งค่าในหน้า Settings")
     try:
         return ask_ai.ask(body.question, provider, key,
-                          settings["models"][provider])
+                          settings["models"][provider], factory_id=fid)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:  # noqa: BLE001

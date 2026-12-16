@@ -180,24 +180,31 @@ def _narrate(question, digest, provider, api_key, model):
     return (text or "").strip()
 
 
-def _cache_key(question):
-    return re.sub(r"\s+", " ", (question or "").strip().lower())
+def _cache_key(question, factory_id):
+    # The factory is part of the key: the same question asked from two
+    # factories has two different answers, and must never be served across.
+    return (factory_id or "__all__",
+            re.sub(r"\s+", " ", (question or "").strip().lower()))
 
 
-def ask(question, provider, api_key, model):
-    """Answer one question. Returns the narrated text plus the raw computation."""
+def ask(question, provider, api_key, model, *, factory_id):
+    """Answer one question. Returns the narrated text plus the raw computation.
+
+    factory_id has no default on purpose: the caller must say whose orders the
+    answer may come from (None only for a super_admin, who sees every factory).
+    """
     question = (question or "").strip()
     if not question:
         raise ValueError("กรุณาพิมพ์คำถาม")
     if len(question) > 500:
         raise ValueError("คำถามยาวเกินไป กรุณาถามให้สั้นลง")
 
-    key = _cache_key(question)
+    key = _cache_key(question, factory_id)
     hit = _answer_cache.get(key)
     if hit and time.time() - hit["at"] < ANSWER_CACHE_TTL:
         return {**hit["payload"], "cached": True}
 
-    orders = analytics.load_orders()
+    orders = analytics.load_orders(factory_id=factory_id)
     if not orders:
         return {"answer": "ยังไม่มีข้อมูลใบสั่งผลิตในระบบเลยค่ะ ลองสแกนเข้ามาก่อนนะคะ", "kind": "empty",
                 "rows": [], "cached": False}

@@ -1242,3 +1242,43 @@ class TestOrderListStatusFilter:
             _, ls = self._get(client, qs, ["edit_order"])
             assert ls.call_args.kwargs["statuses"] is None
             assert ls.call_args.kwargs["keep"] is None
+
+
+# ---------------------------------------------------------------------------
+# /api/ask passes the caller's factory, never "every factory" for a factory user
+# ---------------------------------------------------------------------------
+class TestAskFactoryScope:
+    def _post(self, user):
+        def as_user(authorization: str = ""):
+            return user
+        app.dependency_overrides[main.auth.verify_token] = as_user
+        try:
+            with patch("main.auth.verify_token", new=as_user), \
+                 patch("main.store") as st, \
+                 patch("main._api_key", return_value="k"), \
+                 patch("main.ask_ai.ask", return_value={"answer": "ok"}) as ask:
+                st.get_settings.return_value = {"provider": "gemini", "models": {"gemini": "m"}}
+                st.get_permissions.return_value = {user["role"]: ["ask"]}
+                resp = TestClient(app).post("/api/ask", json={"question": "q"},
+                                            headers={"Authorization": "Bearer t"})
+        finally:
+            app.dependency_overrides.clear()
+        return resp, ask
+
+    def test_factory_user_gets_own_factory(self):
+        resp, ask = self._post({"uid": "u", "email": "u@x", "role": "approver",
+                                "factory_id": "f1"})
+        assert resp.status_code == 200
+        assert ask.call_args.kwargs["factory_id"] == "f1"
+
+    def test_super_admin_gets_all(self):
+        resp, ask = self._post({"uid": "u", "email": "u@x", "role": "super_admin",
+                                "factory_id": None})
+        assert resp.status_code == 200
+        assert ask.call_args.kwargs["factory_id"] is None
+
+    def test_user_without_factory_is_refused(self):
+        resp, ask = self._post({"uid": "u", "email": "u@x", "role": "staff",
+                                "factory_id": None})
+        assert resp.status_code == 403
+        ask.assert_not_called()
