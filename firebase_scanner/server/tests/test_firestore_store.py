@@ -617,3 +617,121 @@ class TestParkPending:
         fields = ref.update.call_args[0][0]
         assert fields["status"] == "failed"
         assert "retry_count" not in fields
+
+
+# ---------------------------------------------------------------------------
+# settings cache: permission checks no longer read settings on every request
+# ---------------------------------------------------------------------------
+class TestSettingsCache:
+    def _db(self, mock_db, data):
+        doc = MagicMock()
+        doc.exists = True
+        doc.to_dict.return_value = data
+        mock_db.return_value.collection.return_value.document.return_value.get.return_value = doc
+        return mock_db.return_value.collection.return_value.document.return_value.get
+
+    def test_second_read_is_cached(self):
+        with patch.object(store, "db") as mock_db:
+            get = self._db(mock_db, {"provider": "claude"})
+            assert store.get_settings()["provider"] == "claude"
+            assert store.get_settings()["provider"] == "claude"
+            assert get.call_count == 1
+
+    def test_callers_cannot_change_the_cached_copy(self):
+        with patch.object(store, "db") as mock_db:
+            self._db(mock_db, {"models": {"claude": "m1"}})
+            store.get_settings()["models"]["claude"] = "changed"
+            assert store.get_settings()["models"]["claude"] == "m1"
+            # ...nor the defaults behind it.
+            assert store.DEFAULT_SETTINGS["models"].get("claude") != "changed"
+
+    def test_save_settings_clears_cache(self):
+        with patch.object(store, "db") as mock_db:
+            get = self._db(mock_db, {"provider": "claude"})
+            store.get_settings()
+            store.save_settings({"provider": "gemini"})
+            store.get_settings()
+            assert get.call_count >= 2
+
+    def test_cache_expires(self, monkeypatch):
+        with patch.object(store, "db") as mock_db:
+            get = self._db(mock_db, {})
+            store.get_settings()
+            real = store.time.monotonic
+            monkeypatch.setattr(store.time, "monotonic",
+                                lambda: real() + store.SETTINGS_CACHE_TTL + 1)
+            store.get_settings()
+            assert get.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# orders_for_export: a date range is read from Firestore, not filtered in Python
+# ---------------------------------------------------------------------------
+class TestOrdersForExportRange:
+    def _query(self, mock_db, rows=()):
+        q = MagicMock(name="query")
+        q.where.return_value = q
+        q.order_by.return_value = q
+        docs = []
+        for i, r in enumerate(rows):
+            d = MagicMock()
+            d.id = f"o{i}"
+            d.to_dict.return_value = dict(r)
+            docs.append(d)
+        q.stream.return_value = docs
+        mock_db.return_value.collection.return_value = q
+        return q
+
+    def _wheres(self, q):
+        return [c.args for c in q.where.call_args_list]
+
+    def test_document_date_range_goes_to_firestore(self):
+        with patch.object(store, "db") as mock_db:
+            q = self._query(mock_db, [{"document_date": "2026-12-01"}])
+            out = store.orders_for_export("f1", "approved", "document_date",
+                                          "2026-12-01", "2026-12-03")
+        w = self._wheres(q)
+        assert ("document_date", ">=", "2026-12-01") in w
+        assert ("document_date", "<=", "2026-12-03") in w
+        assert [o["id"] for o in out] == ["o0"]
+
+    def test_scanned_at_range_uses_bangkok_days(self):
+        import datetime as dt
+        with patch.object(store, "db") as mock_db:
+            q = self._query(mock_db)
+            store.orders_for_export("f1", "approved", "scanned_at",
+                                    "2026-12-01", "2026-12-01")
+        w = {(a[0], a[1]): a[2] for a in self._wheres(q)}
+        lo, hi = w[("scanned_at", ">=")], w[("scanned_at", "<")]
+        assert lo.utcoffset() == dt.timedelta(hours=7)
+        assert hi - lo == dt.timedelta(days=1)
+
+    def test_no_dates_reads_whole_status(self):
+        with patch.object(store, "db") as mock_db:
+            q = self._query(mock_db)
+            store.orders_for_export("f1", "approved", "document_date", None, None)
+        assert all(a[0] != "document_date" for a in self._wheres(q))
+
+    def test_all_factories_does_not_need_a_missing_index(self):
+        with patch.object(store, "db") as mock_db:
+            q = self._query(mock_db)
+            store.orders_for_export(None, "approved", "document_date",
+                                    "2026-12-01", "2026-12-03")
+        assert all(a[0] != "document_date" for a in self._wheres(q))
+
+    def test_falls_back_to_full_read_when_index_missing(self):
+        with patch.object(store, "db") as mock_db:
+            q = self._query(mock_db, [{"document_date": "2026-12-01"}])
+            calls = {"n": 0}
+            rows = q.stream.return_value
+
+            def stream():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise Exception("FAILED_PRECONDITION: needs index")
+                return rows
+            q.stream.side_effect = stream
+            out = store.orders_for_export("f1", "approved", "document_date",
+                                          "2026-12-01", "2026-12-03")
+        assert calls["n"] == 2
+        assert len(out) == 1
