@@ -637,6 +637,11 @@ class TestSettingsCache:
             assert store.get_settings()["provider"] == "claude"
             assert get.call_count == 1
 
+    def test_provider_defaults_to_gemini(self):
+        with patch.object(store, "db") as mock_db:
+            self._db(mock_db, {"drive_folder_id": "x"})
+            assert store.get_settings()["provider"] == "gemini"
+
     def test_callers_cannot_change_the_cached_copy(self):
         with patch.object(store, "db") as mock_db:
             self._db(mock_db, {"models": {"claude": "m1"}})

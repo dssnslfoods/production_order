@@ -54,7 +54,10 @@ def normalize_role(role):
     return LEGACY_ROLE_ALIASES.get(role, role)
 
 DEFAULT_SETTINGS = {
-    "provider": "claude",
+    # The provider the live system has a server key for (Secret Manager
+    # gemini-api-key). A default with no key stops every scan when the stored
+    # settings lack a provider, e.g. on a fresh install.
+    "provider": "gemini",
     "models": {"claude": "claude-opus-4-8", "gemini": "gemini-2.5-flash", "openai": "gpt-4o"},
     "api_keys": {"claude": "", "gemini": "", "openai": ""},
     "drive_folder_id": "",
