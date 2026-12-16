@@ -3002,7 +3002,11 @@ window.showPage = (page) => {
   document.querySelector(`.nav-item[data-page="${page}"]`)?.classList.add('active');
   document.querySelectorAll('.tab-item').forEach(n => n.classList.remove('active'));
   document.querySelector(`.tab-item[data-page="${page}"]`)?.classList.add('active');
-  if(page==='dashboard') loadReport();
+  if(page==='dashboard'){
+    loadReport();
+    // A run went by while this tab was elsewhere: the cached schedule is stale.
+    if(nextRunTs && nextRunTs <= Date.now()) loadSchedule(true);
+  }
   if(page==='scan'){ loadPending(); loadSchedule(); loadDeadLetter(); }
   if(page==='orders'){ loadOrders(); refreshWorkflowCounts(); }
   if(page==='factories') loadFactories();
@@ -3034,7 +3038,11 @@ async function token(){ return auth.currentUser ? await auth.currentUser.getIdTo
 const API_CACHE_TTL = {"/report": 60000, "/export/status": 60000,
                        "/orders/counts": 60000,
                        "/export/batches": 60000, "/orders": 30000,
-                       "/export/preview": 30000, "/factories": 300000};
+                       "/export/preview": 30000, "/factories": 300000,
+                       // Dashboard extras: each reads thousands of orders server-side
+                       // and changes slowly; the schedule changes only when edited.
+                       "/analytics/health": 120000, "/analytics/forecast": 120000,
+                       "/dead-letter": 30000, "/schedule": 300000};
 const _apiCache = new Map();
 function _cacheTtl(path){
   const key = Object.keys(API_CACHE_TTL).find(k => path === k || path.startsWith(k + "?"));
@@ -3750,6 +3758,16 @@ function filtersActive(){
 window.debouncedOrderFilter = debounce(() => applyOrderFilters(), 200);
 window.applyOrderFilters = () => {
   const status = $("statusFilter").value;
+  // A different status is a different list on the server: fetch it, and this
+  // runs again when it arrives.
+  if(status !== ordersStatus && !loadingAll){
+    // null, not the new status: switching back before this page arrives must
+    // still count as a change, or the emptied list would stay empty.
+    allOrders = []; ordersCursor = null; ordersLoadedAt = 0; ordersStatus = null;
+    renderOrders([]);
+    loadOrders();
+    return;
+  }
   const q = ($("ordSearch")?.value || "").trim().toLowerCase();
   const from = $("ordFrom")?.value || "";
   const to = $("ordTo")?.value || "";
@@ -3794,7 +3812,9 @@ window.applyOrderFilters = () => {
   // Any filter is meaningless over a partial list (only the newest page is
   // loaded), so pull the rest in — a status gate would otherwise show 0 rows
   // while the workflow bar counts every order in the factory.
-  if((filtersActive() || status !== "all") && ordersCursor && !loadingAll) ensureAllOrders();
+  // The status is already filtered by the server; only the search and dates
+  // still need the rest of that status's pages.
+  if(filtersActive() && ordersCursor && !loadingAll) ensureAllOrders();
 };
 window.applyStatusFilter = () => applyOrderFilters();   // kept for older call sites
 
@@ -3831,7 +3851,9 @@ window.ensureAllOrders = async () => {
   if(lb) lb.innerHTML = '<span class="muted">กำลังโหลดรายการทั้งหมดเพื่อกรอง…</span>';
   let guard = 0;
   try{
-    while(ordersCursor && guard++ < 40) await loadOrders(true, 500);   // server caps a page at 500
+    const status = $("statusFilter").value;
+    while(ordersCursor && guard++ < 40 && $("statusFilter").value === status)
+      await loadOrders(true, 500);   // server caps a page at 500
   } finally {
     loadingAll = false;
     if(lb) lb.innerHTML = ordersCursor
@@ -3920,23 +3942,34 @@ window.refreshWorkflowCounts = () => wfFetching ||= api("/orders/counts")
 
 let ordersCursor = null;
 let ordersLoadedAt = 0;
+// The status the list in hand was loaded for.  The server filters by status
+// (/orders?status=), so picking "รออนุมัติ" downloads those orders only,
+// not the whole factory to be filtered here.
+let ordersStatus = "all";
 window.loadOrders = async (append, limit = 50) => {
   try{
+    const status = $("statusFilter")?.value || "all";
+    if(append && status !== ordersStatus) append = false;   // a page of another filter
     let url = "/orders?limit=" + limit;
+    if(status !== "all") url += "&status=" + encodeURIComponent(status);
     if(append && ordersCursor) url += "&cursor=" + encodeURIComponent(ordersCursor);
     const j = await (await api(url)).json();
     const items = j.orders||[];
+    // The filter changed while this page was on its way: a newer call owns the list.
+    if(($("statusFilter")?.value || "all") !== status) return;
     // Leaving the order list and coming back re-reads the first page; that must
     // not throw away a full list already in hand, or filtering downloads all
     // 2000+ orders again.  Only an unchanged list may be kept: every write and
     // every refresh goes through clearApiCache, which zeroes ordersLoadedAt.
     // Keeping does not extend the window - the list is at most 60s old.
-    const keepFuller = !append && allOrders.length > items.length
+    const keepFuller = !append && status === ordersStatus
+      && allOrders.length > items.length
       && Date.now() - ordersLoadedAt < 60000;
     if(!keepFuller){
       ordersCursor = j.next_cursor || null;
       allOrders = append ? allOrders.concat(items) : items;
       ordersLoadedAt = Date.now();
+      ordersStatus = status;
     }
     applyOrderFilters();
     const lb = $("loadMoreBar");
@@ -5826,6 +5859,13 @@ window.loadActivity = async () => {
 let nextRunTs = null;
 let _cronPolling = false;
 let _lastPendingCount = null;
+// The run time already watched: if the schedule has not moved on yet (or could
+// not be read), the countdown stays at zero, and without this every open tab
+// would start polling again straight away, for ever.
+let _cronWatchedTs = null;
+function _onScanPages(){
+  return ["dashboard", "scan"].some(p => !$("page-" + p)?.classList.contains("hidden"));
+}
 setInterval(() => {
   const el = $("countdown"); if(!el) return;
   if(document.hidden) return;
@@ -5833,7 +5873,10 @@ setInterval(() => {
   let diff = Math.floor((nextRunTs - Date.now())/1000);
   if(diff <= 0){
     el.textContent = "กำลังสแกน…";
-    if(!_cronPolling){ _cronPolling = true; _pollAfterCron(); }
+    // Only a tab showing the queue needs to follow the run.
+    if(!_cronPolling && _cronWatchedTs !== nextRunTs && _onScanPages()){
+      _cronPolling = true; _cronWatchedTs = nextRunTs; _pollAfterCron();
+    }
     return;
   }
   _cronPolling = false;
@@ -5844,28 +5887,30 @@ async function _pollAfterCron(){
   let tries = 0;
   while(_cronPolling && tries < 12){
     tries++;
-    await new Promise(r => setTimeout(r, 5000));
+    // Spread out, so several open tabs do not all ask at the same instant.
+    await new Promise(r => setTimeout(r, 5000 + Math.random() * 3000));
     try{
       const j = await (await api("/pending")).json();
       const cnt = (j.pending||[]).length;
       if(_lastPendingCount !== null && cnt < _lastPendingCount){
-        loadPending(); loadReport(); loadSchedule(); loadOrders();
+        loadPending(); loadReport(); loadSchedule(true); loadOrders();
         _cronPolling = false; _lastPendingCount = cnt; return;
       }
       _lastPendingCount = cnt;
       if(cnt === 0){
-        loadReport(); loadSchedule(); loadOrders();
+        loadReport(); loadSchedule(true); loadOrders();
         _cronPolling = false; return;
       }
     }catch(e){}
   }
-  loadPending(); loadReport(); loadSchedule();
+  loadPending(); loadReport(); loadSchedule(true);
   _cronPolling = false;
 }
 
-window.loadSchedule = async () => {
+window.loadSchedule = async (fresh) => {
   try{
-    const s = await (await api("/schedule")).json();
+    // After a run the next run time has moved: skip the cached answer then.
+    const s = await (await api("/schedule", {fresh: !!fresh})).json();
     nextRunTs = s.next_run ? new Date(s.next_run).getTime() : null;
     const el = $("schedPreviewText");
     if(el) el.textContent = s.state === "PAUSED" ? "⏸ หยุดอยู่" : "✓ ทำงานปกติ";

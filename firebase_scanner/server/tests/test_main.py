@@ -675,7 +675,7 @@ class TestPagination:
                               headers={"Authorization": "Bearer test"})
         assert resp.status_code == 200
         mock_store.list_orders.assert_called_once_with(limit=100, cursor="abc123", factory_id="f1",
-                                                       statuses=None)
+                                                       statuses=None, keep=None)
 
     def _client_as(self, role, factory_id):
         async def user(authorization: str = ""):
@@ -1196,3 +1196,49 @@ class TestUploadsAreNotAsync:
         assert resp.status_code == 200, resp.text
         assert resp.json()["id"] == "new-id"
         assert mock_store.upload_image.call_args.args[0] == b"IMG"
+
+
+# ---------------------------------------------------------------------------
+# /api/orders?status=: the list's status filter is applied by the server
+# ---------------------------------------------------------------------------
+class TestOrderListStatusFilter:
+    def _get(self, client, qs, perms):
+        with patch("main.store") as st:
+            st.get_permissions.return_value = {"admin": perms}
+            st.list_orders.return_value = ([], None)
+            resp = client.get("/api/orders" + qs, headers={"Authorization": "Bearer test"})
+        return resp, st.list_orders
+
+    def test_single_stage_goes_to_firestore(self, client):
+        resp, ls = self._get(client, "?status=pending_approval", ["edit_order"])
+        assert resp.status_code == 200
+        assert ls.call_args.kwargs["statuses"] == ("pending_approval",)
+        assert ls.call_args.kwargs["keep"] is None
+
+    def test_approved_includes_legacy_exported(self, client):
+        _, ls = self._get(client, "?status=approved", ["edit_order"])
+        assert ls.call_args.kwargs["statuses"] == ("approved", "exported")
+
+    def test_not_exported_skips_marked_orders(self, client):
+        _, ls = self._get(client, "?status=not_exported", ["edit_order"])
+        kw = ls.call_args.kwargs
+        assert kw["statuses"] == ("approved",)
+        assert kw["keep"]({"exported_at": None}) and not kw["keep"]({"exported_at": "x"})
+
+    def test_needs_review_keeps_role_limit(self, client):
+        # An approver-only role still sees only its stages.
+        _, ls = self._get(client, "?status=needs_review", ["approve"])
+        kw = ls.call_args.kwargs
+        assert kw["statuses"] == main.APPROVER_STATUSES
+        assert kw["keep"]({"needs_review": True}) and not kw["keep"]({})
+
+    def test_hidden_stage_returns_nothing_without_reading(self, client):
+        resp, ls = self._get(client, "?status=draft", ["approve"])
+        assert resp.json() == {"orders": [], "next_cursor": None}
+        ls.assert_not_called()
+
+    def test_all_or_unknown_is_the_old_list(self, client):
+        for qs in ("", "?status=all", "?status=nonsense"):
+            _, ls = self._get(client, qs, ["edit_order"])
+            assert ls.call_args.kwargs["statuses"] is None
+            assert ls.call_args.kwargs["keep"] is None

@@ -735,3 +735,55 @@ class TestOrdersForExportRange:
                                           "2026-12-01", "2026-12-03")
         assert calls["n"] == 2
         assert len(out) == 1
+
+
+class TestListOrdersKeep:
+    def _db(self, mock_db, rows):
+        q = MagicMock(name="query")
+        q.where.return_value = q
+        q.order_by.return_value = q
+        q.limit.return_value = q
+        docs = []
+        for i, r in enumerate(rows):
+            d = MagicMock()
+            d.id = f"o{i}"
+            d.to_dict.return_value = dict(r)
+            docs.append(d)
+        q.stream.return_value = docs
+        mock_db.return_value.collection.return_value = q
+        return q
+
+    def test_keep_fills_the_page_from_unlimited_stream(self):
+        rows = [{"status": "approved", "exported_at": "x"}] * 3 + \
+               [{"status": "approved"}] * 3
+        with patch.object(store, "db") as mock_db:
+            q = self._db(mock_db, rows)
+            out, nxt = store.list_orders(limit=2, factory_id="f1", statuses=("approved",),
+                                         keep=lambda o: not o.get("exported_at"))
+        q.limit.assert_not_called()     # a limit would cut off before the page fills
+        assert [o["id"] for o in out] == ["o3", "o4"]
+        assert nxt == "o4"
+
+    def test_without_keep_the_query_is_limited(self):
+        with patch.object(store, "db") as mock_db:
+            q = self._db(mock_db, [{"status": "draft"}])
+            store.list_orders(limit=5, factory_id="f1", statuses=("draft",))
+        q.limit.assert_called_once_with(6)
+
+
+class TestDashboardStatsDoc:
+    def test_all_factories_id_is_not_reserved(self):
+        assert store._dash_stats_id("__all__") == "all_factories"
+        assert store._dash_stats_id("abc") == "abc"
+
+    def test_round_trip(self):
+        with patch.object(store, "db") as mock_db:
+            ref = mock_db.return_value.collection.return_value.document.return_value
+            store.save_dashboard_stats("f1", {"uploaders": []}, 12.5)
+            ref.set.assert_called_once_with({"at": 12.5, "stats": {"uploaders": []}})
+            doc = MagicMock(exists=True)
+            doc.to_dict.return_value = {"at": 12.5, "stats": {"uploaders": []}}
+            ref.get.return_value = doc
+            assert store.get_dashboard_stats("f1") == {"at": 12.5, "stats": {"uploaders": []}}
+            ref.get.return_value = MagicMock(exists=False)
+            assert store.get_dashboard_stats("f1") is None

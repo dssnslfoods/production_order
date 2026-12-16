@@ -809,12 +809,37 @@ def _visible_order(order_id, user):
     return o
 
 
+# The order list's status filter, as the page names it -> (stages, extra test).
+# Filtering here means a status the user picks reads that stage's orders, not
+# the whole factory, which is what the page used to download to filter itself.
+ORDER_LIST_FILTERS = {
+    "draft": (("draft",), None),
+    "pending_review": (("pending_review",), None),
+    "returned_to_review": (("returned_to_review",), None),
+    "pending_approval": (("pending_approval",), None),
+    "approved": (("approved", "exported"), None),
+    "not_exported": (("approved",), lambda o: not o.get("exported_at")),
+    "needs_review": (None, lambda o: bool(o.get("needs_review"))),
+}
+
+
 @app.get("/api/orders")
 def orders(limit: int = 100, cursor: Optional[str] = None,
+           status: Optional[str] = None,
            user=Depends(auth.verify_token)):
+    statuses = _visible_statuses(user)
+    keep = None
+    if status and status in ORDER_LIST_FILTERS:
+        wanted, keep = ORDER_LIST_FILTERS[status]
+        if wanted is not None:
+            # Never widen what the role may see: an approver asking for drafts
+            # gets none, as the full list would have shown them none.
+            statuses = tuple(s for s in wanted if statuses is None or s in statuses)
+            if not statuses:
+                return {"orders": [], "next_cursor": None}
     items, next_cursor = store.list_orders(limit=min(limit, 500), cursor=cursor,
                                            factory_id=_fid(user),
-                                           statuses=_visible_statuses(user))
+                                           statuses=statuses, keep=keep)
     return {"orders": items, "next_cursor": next_cursor}
 
 
@@ -1582,7 +1607,7 @@ def flush(body: FlushIn, user=Depends(admin_only)):
     mock_only = body.scope != "all"
     deleted = store.flush_data(mock_only=mock_only,
                                include_activity=body.include_activity)
-    analytics.invalidate_cache()
+    analytics.invalidate_cache(hard=True)
     # Logged after the fact, so the audit trail survives even a full wipe.
     store.log_activity("flush_data", user["email"], user["role"],
                        f"ล้างข้อมูล ({'ทั้งหมด' if not mock_only else 'เฉพาะข้อมูลทดสอบ'}): "

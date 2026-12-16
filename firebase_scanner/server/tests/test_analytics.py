@@ -461,40 +461,152 @@ class TestSapStatus:
 
 
 class TestOrderCacheScope:
-    def test_each_factory_keeps_its_own_entry_and_a_write_drops_both(self):
-        analytics.invalidate_cache()
+    def test_each_factory_keeps_its_own_entry(self):
+        analytics.invalidate_cache(hard=True)
         with patch.object(analytics.store, "list_orders",
                           side_effect=[([{"id": "f1"}], None), ([{"id": "f2"}], None)]) as ls:
             assert analytics.load_orders(factory_id="f1") == [{"id": "f1"}]
             assert analytics.load_orders(factory_id="f2") == [{"id": "f2"}]
             assert analytics.load_orders(factory_id="f1") == [{"id": "f1"}]   # cached
             assert ls.call_count == 2
-        analytics.invalidate_cache()
+
+    def test_a_write_marks_out_of_date_and_reloads_after_grace(self, monkeypatch):
+        analytics.invalidate_cache(hard=True)
         with patch.object(analytics.store, "list_orders",
-                          return_value=([{"id": "fresh"}], None)) as ls:
+                          side_effect=[([{"id": "old"}], None), ([{"id": "fresh"}], None)]) as ls:
+            analytics.load_orders(factory_id="f1")
+            analytics.invalidate_cache()
+            # Within the grace period the marked entry is still used...
+            assert analytics.load_orders(factory_id="f1") == [{"id": "old"}]
+            real = analytics.time.time
+            monkeypatch.setattr(analytics.time, "time",
+                                lambda: real() + analytics.WRITE_GRACE + 1)
+            # ...after it, the next caller reads again.
             assert analytics.load_orders(factory_id="f1") == [{"id": "fresh"}]
+            assert ls.call_count == 2
+
+    def test_unmarked_entry_lasts_the_full_ttl(self, monkeypatch):
+        analytics.invalidate_cache(hard=True)
+        with patch.object(analytics.store, "list_orders", return_value=([], None)) as ls:
+            analytics.load_orders(factory_id="f1")
+            real = analytics.time.time
+            monkeypatch.setattr(analytics.time, "time",
+                                lambda: real() + analytics.WRITE_GRACE + 1)
+            analytics.load_orders(factory_id="f1")
             assert ls.call_count == 1
+
+    def test_write_during_a_read_leaves_it_marked(self):
+        analytics.invalidate_cache(hard=True)
+
+        def read_while_someone_writes(**_k):
+            analytics.invalidate_cache()
+            return ([{"id": "x"}], None)
+        with patch.object(analytics.store, "list_orders", side_effect=read_while_someone_writes):
+            analytics.load_orders(factory_id="f1")
+        assert analytics._cache["f1"]["dirty"] is True
+
+    def test_hard_invalidate_drops_at_once(self):
+        analytics.invalidate_cache(hard=True)
+        with patch.object(analytics.store, "list_orders",
+                          side_effect=[([{"id": "a"}], None), ([{"id": "b"}], None)]):
+            analytics.load_orders(factory_id="f1")
+            analytics.invalidate_cache(hard=True)
+            assert analytics.load_orders(factory_id="f1") == [{"id": "b"}]
+
+    def test_simultaneous_misses_read_once(self):
+        import threading
+        analytics.invalidate_cache(hard=True)
+        gate = threading.Event()
+        calls = []
+
+        def slow(**_k):
+            calls.append(1)
+            gate.wait(2)
+            return ([{"id": "x"}], None)
+        with patch.object(analytics.store, "list_orders", side_effect=slow):
+            ts = [threading.Thread(target=analytics.load_orders, kwargs={"factory_id": "f1"})
+                  for _ in range(4)]
+            for t in ts:
+                t.start()
+            gate.set()
+            for t in ts:
+                t.join(3)
+        assert len(calls) == 1
 
 
 class TestDashboardStats:
+    ROWS = [{"scanned_by": "a@x", "status": "approved", "lines": []},
+            {"scanned_by": "a@x", "status": "draft", "lines": []},
+            {"scanned_by": None, "status": "draft", "lines": []}]
+
     def setup_method(self):
         analytics._stats_cache.clear()
+        analytics._stats_refreshing.clear()
 
-    def test_recomputed_only_after_fifteen_minutes(self):
-        rows = [{"scanned_by": "a@x", "status": "approved", "lines": []},
-                {"scanned_by": "a@x", "status": "draft", "lines": []},
-                {"scanned_by": None, "status": "draft", "lines": []}]
-        with patch.object(analytics, "load_orders", return_value=rows) as load:
+    def _store(self, saved=None):
+        """Patch the Firestore copy; background refreshes run inline."""
+        self.saved = {}
+        get = patch.object(analytics.store, "get_dashboard_stats", return_value=saved)
+        put = patch.object(analytics.store, "save_dashboard_stats",
+                           side_effect=lambda k, st, at: self.saved.update({k: (st, at)}))
+        spawn = patch.object(analytics, "_spawn", side_effect=lambda fn: fn())
+        return get, put, spawn
+
+    def test_fresh_numbers_are_reused_for_fifteen_minutes(self):
+        get, put, spawn = self._store()
+        with get, put, spawn, patch.object(analytics, "load_orders", return_value=self.ROWS) as load:
             first = analytics.dashboard_stats(factory_id="f1", now=1000)
             analytics.dashboard_stats(factory_id="f1", now=1000 + 899)
             assert load.call_count == 1
-            analytics.dashboard_stats(factory_id="f1", now=1000 + 900)
-            assert load.call_count == 2
         assert first["uploaders"] == [{"email": "a@x", "count": 2}, {"email": "ระบบ", "count": 1}]
         assert first["computed_at"].startswith("1970-01-01T00:16:40")
+        assert self.saved["f1"][1] == 1000
+
+    def test_old_numbers_are_served_while_refreshing(self):
+        get, put, spawn = self._store()
+        with get, put, patch.object(analytics, "_spawn") as bg, \
+             patch.object(analytics, "load_orders", return_value=self.ROWS) as load:
+            first = analytics.dashboard_stats(factory_id="f1", now=1000)
+            again = analytics.dashboard_stats(factory_id="f1", now=1000 + 900)
+            assert again is first            # nobody waited for a recompute
+            assert load.call_count == 1
+            bg.assert_called_once()           # one refresh started
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 901)
+            bg.assert_called_once()           # not a second while one runs
+
+    def test_background_refresh_updates_the_numbers(self):
+        get, put, spawn = self._store()
+        with get, put, spawn, patch.object(analytics, "load_orders", return_value=self.ROWS):
+            analytics.dashboard_stats(factory_id="f1", now=1000)
+            analytics.dashboard_stats(factory_id="f1", now=1000 + 900)
+        assert analytics._stats_cache["f1"]["at"] > 1000
+        assert not analytics._stats_refreshing
+
+    def test_new_server_reads_the_saved_copy(self):
+        saved = {"at": 5000.0, "stats": {"uploaders": [], "variance": {}, "computed_at": "t"}}
+        get, put, spawn = self._store(saved)
+        with get, put, spawn, patch.object(analytics, "load_orders") as load:
+            assert analytics.dashboard_stats(factory_id="f1", now=5100) == saved["stats"]
+            load.assert_not_called()
+
+    def test_a_day_old_copy_is_recomputed_before_answering(self):
+        saved = {"at": 0.0, "stats": {"uploaders": [], "variance": {}, "computed_at": "t"}}
+        get, put, spawn = self._store(saved)
+        with get, put, spawn, patch.object(analytics, "load_orders", return_value=self.ROWS):
+            st = analytics.dashboard_stats(factory_id="f1",
+                                           now=analytics.DASHBOARD_STATS_MAX_AGE + 1)
+        assert st["uploaders"][0]["email"] == "a@x"
+
+    def test_firestore_trouble_does_not_break_the_page(self):
+        with patch.object(analytics.store, "get_dashboard_stats", side_effect=RuntimeError), \
+             patch.object(analytics.store, "save_dashboard_stats", side_effect=RuntimeError), \
+             patch.object(analytics, "load_orders", return_value=self.ROWS):
+            st = analytics.dashboard_stats(factory_id="f1", now=1000)
+        assert st["uploaders"][0]["count"] == 2
 
     def test_a_write_does_not_clear_it(self):
-        with patch.object(analytics, "load_orders", return_value=[]) as load:
+        get, put, spawn = self._store()
+        with get, put, spawn, patch.object(analytics, "load_orders", return_value=[]) as load:
             analytics.dashboard_stats(factory_id="f1", now=0)
             analytics.invalidate_cache()
             analytics.dashboard_stats(factory_id="f1", now=10)
