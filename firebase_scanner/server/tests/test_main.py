@@ -96,6 +96,61 @@ class TestConfig:
         assert data["role"] == "admin"
 
 
+    @staticmethod
+    def _post_provider(client, settings, body, env=None):
+        import os
+        with patch("main.store") as mock_store, patch.dict(os.environ, env or {}, clear=False):
+            for k in ("CLAUDE_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"):
+                if not env or k not in env:
+                    os.environ.pop(k, None)
+            mock_store.get_settings.return_value = settings
+            mock_store.get_permissions.return_value = {"admin": ["dashboard"]}
+            resp = client.post("/api/config", json=body, headers={"Authorization": "Bearer test"})
+            return resp, mock_store
+
+    _SETTINGS = {"provider": "gemini", "models": {"claude": "m", "gemini": "g", "openai": "o"},
+                 "api_keys": {"claude": "", "gemini": "", "openai": ""}, "drive_folder_id": ""}
+
+    def test_refuses_a_provider_with_no_key(self, client):
+        resp, store = self._post_provider(client, self._SETTINGS, {"provider": "claude"},
+                                          env={"GEMINI_API_KEY": "g-key"})
+        assert resp.status_code == 400
+        assert "claude" in resp.json()["detail"]
+        store.save_settings.assert_not_called()
+
+    def test_server_key_counts(self, client):
+        resp, store = self._post_provider(client, self._SETTINGS, {"provider": "gemini"},
+                                          env={"GEMINI_API_KEY": "g-key"})
+        assert resp.status_code == 200
+        store.save_settings.assert_called_once_with({"provider": "gemini"})
+
+    def test_admin_entered_key_counts(self, client):
+        settings = dict(self._SETTINGS, api_keys={"claude": "sk-x", "gemini": "", "openai": ""})
+        resp, store = self._post_provider(client, settings, {"provider": "claude"})
+        assert resp.status_code == 200
+
+    def test_key_sent_with_the_switch_counts(self, client):
+        resp, store = self._post_provider(
+            client, self._SETTINGS, {"provider": "openai", "api_keys": {"openai": "sk-o"}})
+        assert resp.status_code == 200
+
+    def test_masked_placeholder_is_not_a_key(self, client):
+        resp, store = self._post_provider(
+            client, self._SETTINGS, {"provider": "openai", "api_keys": {"openai": "••••1234"}})
+        assert resp.status_code == 400
+
+    def test_refuses_an_unknown_provider(self, client):
+        resp, store = self._post_provider(client, self._SETTINGS, {"provider": "llama"},
+                                          env={"GEMINI_API_KEY": "g-key"})
+        assert resp.status_code == 400
+        store.save_settings.assert_not_called()
+
+    def test_other_settings_save_without_a_key(self, client):
+        resp, store = self._post_provider(client, self._SETTINGS, {"auto_crop": True})
+        assert resp.status_code == 200
+        store.save_settings.assert_called_once_with({"auto_crop": True})
+
+
 # ---------------------------------------------------------------------------
 # Orders endpoints
 # ---------------------------------------------------------------------------

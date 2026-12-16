@@ -248,6 +248,22 @@ class ConfigIn(BaseModel):
     sap_export_role: Optional[str] = None
 
 
+def _check_provider_has_key(provider, new_keys):
+    """Refuse to switch scanning to a provider nobody can call.
+
+    Saving one without a key stops every scan with a 400, while the scheduled
+    run still reports 200, so nobody notices until the queue has piled up.
+    A key sent in the same request counts.
+    """
+    if provider not in _ENV_KEY:
+        raise HTTPException(status_code=400, detail=f"ไม่รู้จักผู้ให้บริการ AI '{provider}'")
+    if not (new_keys.get(provider) or _api_key(provider)):
+        raise HTTPException(
+            status_code=400,
+            detail=f"ยังไม่มี API key ของ {provider} — ใส่ key ก่อน แล้วค่อยเลือกใช้ "
+                   f"(ระบบยังใช้ {store.get_settings().get('provider')} อยู่)")
+
+
 @app.post("/api/config")
 def set_config(body: ConfigIn, user=Depends(admin_only)):
     patch = body.model_dump(exclude_none=True)
@@ -260,6 +276,8 @@ def set_config(body: ConfigIn, user=Depends(admin_only)):
         patch["drive_folder_id"] = drive_puller.parse_folder_id(patch["drive_folder_id"])
     if "sap_export_role" in patch and patch["sap_export_role"] not in SAP_EXPORT_ROLES:
         raise HTTPException(status_code=400, detail="role ไม่ถูกต้อง")
+    if "provider" in patch:
+        _check_provider_has_key(patch["provider"], patch.get("api_keys") or {})
     store.save_settings(patch)
     return _masked_config(user["email"])
 

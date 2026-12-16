@@ -3305,9 +3305,16 @@ window.drivePull = async () => {
 };
 window.copySA = () => { const el=$("driveSA"); el.select(); navigator.clipboard.writeText(el.value).then(()=>toast("คัดลอกอีเมลแล้ว")); };
 window.saveProvider = async () => {
-  await api("/config", {method:"POST", headers:{"Content-Type":"application/json"},
+  const r = await api("/config", {method:"POST", headers:{"Content-Type":"application/json"},
     body: JSON.stringify({provider: $("provider").value})});
-  loadConfig(); toast("บันทึกแล้ว");
+  if(r.ok){ toast("บันทึกแล้ว"); }
+  else {
+    // The server refuses a provider with no key; say why, and loadConfig puts the
+    // selection back on the provider that is still in use.
+    const err = await r.json().catch(()=>({}));
+    toast("❌ "+(err.detail||"บันทึกไม่สำเร็จ"));
+  }
+  loadConfig();
 };
 window.saveKey = async (p) => {
   const el=$("key_"+p); const v=el.value.trim();
