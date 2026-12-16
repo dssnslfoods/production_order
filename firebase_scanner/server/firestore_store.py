@@ -1,6 +1,8 @@
 """Firestore + Cloud Storage access. Firebase Admin is initialized lazily on first use."""
+import copy
 import datetime
 import os
+import time
 import uuid
 
 import firebase_admin
@@ -90,13 +92,33 @@ def bucket():
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
-def get_settings():
+# Permission checks read settings on almost every request; keep the stored
+# document for a few seconds.  Writes on this process clear it at once, other
+# processes see them within SETTINGS_CACHE_TTL seconds.
+SETTINGS_CACHE_TTL = 15
+_settings_cache = {"at": 0.0, "raw": None}
+
+
+def invalidate_settings_cache():
+    _settings_cache["raw"] = None
+
+
+def _settings_doc():
+    now = time.monotonic()
+    raw = _settings_cache["raw"]
+    if raw is not None and now - _settings_cache["at"] < SETTINGS_CACHE_TTL:
+        return raw
     doc = db().collection(SETTINGS).document("app").get()
-    if doc.exists:
-        data = dict(DEFAULT_SETTINGS)
-        data.update(doc.to_dict() or {})
-        return data
-    return dict(DEFAULT_SETTINGS)
+    raw = (doc.to_dict() or {}) if doc.exists else {}
+    _settings_cache.update(at=now, raw=raw)
+    return raw
+
+
+def get_settings():
+    # Deep copy: callers (get_permissions, save_settings) mutate what they get.
+    data = copy.deepcopy(DEFAULT_SETTINGS)
+    data.update(copy.deepcopy(_settings_doc()))
+    return data
 
 
 def get_permissions():
@@ -123,6 +145,7 @@ def get_permissions():
                         granted.append(key)
         db().collection(SETTINGS).document("app").set(
             {"role_permissions": perms, "perm_version": PERM_VERSION}, merge=True)
+        invalidate_settings_cache()
 
     # admin/super_admin always keeps users + settings to avoid lockout
     for role in ("super_admin", "admin"):
@@ -148,6 +171,7 @@ def save_permissions(perms):
     # merge=True keeps map keys it was not given, so drop pre-rename role keys.
     ref.update({f"role_permissions.{old}": firestore.DELETE_FIELD
                 for old in LEGACY_ROLE_ALIASES})
+    invalidate_settings_cache()
     return get_permissions()
 
 
@@ -165,6 +189,7 @@ def save_settings(patch):
     if "drive_folder_id" in patch:
         cur["drive_folder_id"] = patch["drive_folder_id"] or ""
     db().collection(SETTINGS).document("app").set(cur)
+    invalidate_settings_cache()
     return cur
 
 
@@ -675,18 +700,32 @@ def sap_status_counted(factory_id=None):
     return {"pending": pending, "exported": exported, "oldest_pending": oldest}
 
 
-def orders_for_export(factory_id=None, status=None):
-    """Every order matching the filter, not just a page of them.
+_BKK = datetime.timezone(datetime.timedelta(hours=7))
 
-    The export used to take the newest 2000 orders and filter those in Python,
-    so a factory past that many could never export its oldest ones.  Firestore
-    does the status filter here and the whole result is streamed.
+
+def _date_range_query(q, field, from_date, to_date):
+    """Narrow q to the dates asked for, in Firestore rather than in Python.
+
+    document_date is a 'YYYY-MM-DD' string (sometimes with a time after it),
+    so the upper bound takes everything that starts with to_date.  scanned_at is
+    a timestamp; the days are Bangkok days, as the export filter reads them.
     """
-    q = db().collection(ORDERS)
-    if factory_id:
-        q = q.where("factory_id", "==", factory_id)
-    if status and status != "all":
-        q = q.where("status", "==", status)
+    if field == "document_date":
+        if from_date:
+            q = q.where("document_date", ">=", from_date)
+        if to_date:
+            q = q.where("document_date", "<=", to_date + "\uf8ff")
+        return q
+    day = lambda v: datetime.datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=_BKK)  # noqa: E731
+    if from_date:
+        q = q.where("scanned_at", ">=", day(from_date))
+    if to_date:
+        q = q.where("scanned_at", "<", day(to_date) + datetime.timedelta(days=1))
+    # The (factory_id, status, scanned_at) index is descending.
+    return q.order_by("scanned_at", direction=firestore.Query.DESCENDING)
+
+
+def _read_export_rows(q):
     out = []
     for d in q.stream():
         row = d.to_dict() or {}
@@ -694,6 +733,38 @@ def orders_for_export(factory_id=None, status=None):
         ts = row.get("scanned_at")
         row["scanned_at"] = ts.isoformat() if hasattr(ts, "isoformat") else None
         out.append(row)
+    return out
+
+
+def orders_for_export(factory_id=None, status=None, field=None,
+                      from_date=None, to_date=None):
+    """Every order matching the filter, not just a page of them.
+
+    The export used to take the newest 2000 orders and filter those in Python,
+    so a factory past that many could never export its oldest ones.  Firestore
+    does the status filter here and the whole result is streamed.
+
+    With a date range, one factory and one status, Firestore also does the
+    date filter (indexes factory_id+status+document_date / scanned_at), so an
+    export of a few days reads those days instead of every approved order the
+    factory ever had.  The caller still filters the dates itself, so this only
+    has to return at least the right orders.  Without a usable index it falls
+    back to reading every order of the status.
+    """
+    q = db().collection(ORDERS)
+    if factory_id:
+        q = q.where("factory_id", "==", factory_id)
+    if status and status != "all":
+        q = q.where("status", "==", status)
+    out = None
+    if ((from_date or to_date) and factory_id and status and status != "all"
+            and field in ("document_date", "scanned_at")):
+        try:
+            out = _read_export_rows(_date_range_query(q, field, from_date, to_date))
+        except Exception:  # noqa: BLE001 - index missing: read it all instead
+            out = None
+    if out is None:
+        out = _read_export_rows(q)
     # Newest first, like the order list; orders with no scan time go last.
     out.sort(key=lambda o: o.get("scanned_at") or "", reverse=True)
     return out

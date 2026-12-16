@@ -28,7 +28,7 @@ def _mock_user(role="admin"):
     return {"uid": "test-uid", "email": "test@test.com", "role": role, "factory_id": "f1"}
 
 
-async def _fake_verify_token(authorization: str = ""):
+def _fake_verify_token(authorization: str = ""):
     return _mock_user()
 
 
@@ -163,7 +163,7 @@ class TestOrders:
         assert resp.json()["has_image"] is True
 
     def test_delete_order(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user()
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -176,7 +176,7 @@ class TestOrders:
         assert resp.json()["deleted"] == "abc"
 
     def test_update_order(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user()
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -191,7 +191,7 @@ class TestOrders:
         assert resp.status_code == 200
 
     def test_update_order_blocked_after_approval(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user()
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -205,7 +205,7 @@ class TestOrders:
         assert resp.status_code == 400
 
     def test_approve_order(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user()
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -219,7 +219,7 @@ class TestOrders:
         assert resp.status_code == 200
 
     def test_approve_order_wrong_status_rejected(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user()
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -232,7 +232,7 @@ class TestOrders:
         assert resp.status_code == 400
 
     def test_confirm_review(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="reviewer")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -246,7 +246,7 @@ class TestOrders:
         assert resp.status_code == 200
 
     def test_confirm_review_allows_returned(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="reviewer")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -260,7 +260,7 @@ class TestOrders:
         assert resp.status_code == 200
 
     def test_reviewer_forwards_draft_straight_to_approval(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="reviewer")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -275,7 +275,7 @@ class TestOrders:
         assert "จากฉบับร่าง" in mock_store.log_activity.call_args[0][3]
 
     def test_confirm_review_wrong_status_rejected(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="reviewer")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -288,7 +288,7 @@ class TestOrders:
         assert resp.status_code == 400
 
     def test_confirm_review_requires_permission(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="staff")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -298,7 +298,7 @@ class TestOrders:
         assert resp.status_code == 403
 
     def test_return_to_review(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="approver")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -314,7 +314,7 @@ class TestOrders:
         assert resp.status_code == 200
 
     def test_return_to_review_requires_reason(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="approver")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -325,7 +325,7 @@ class TestOrders:
         assert resp.status_code == 400
 
     def test_return_to_review_wrong_status_rejected(self, client):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role="approver")
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -338,7 +338,7 @@ class TestOrders:
         assert resp.status_code == 400
 
     def _move(self, client, orders, body, perms=("move_status",), role="approver"):
-        async def fake_verify(auth_header=""):
+        def fake_verify(auth_header=""):
             return _mock_user(role=role)
         with patch("auth.verify_token", new=fake_verify), \
              patch("main.store") as mock_store:
@@ -378,7 +378,7 @@ class TestOrders:
         assert resp.status_code == 403
 
     def _as(self, role, factory_id="f1"):
-        async def fake_verify(authorization: str = ""):
+        def fake_verify(authorization: str = ""):
             return {"uid": "u", "email": f"{role}@test.com", "role": role,
                     "factory_id": factory_id}
         app.dependency_overrides[main.auth.verify_token] = fake_verify
@@ -480,6 +480,20 @@ class TestExport:
         call_args = mock_excel.build_workbook.call_args[0][0]
         assert len(call_args) == 1
         assert call_args[0]["order_no"] == "A"
+
+    def test_export_passes_date_range_to_store(self, client):
+        """The date range reaches the Firestore query, not only the Python filter."""
+        with patch("main.store") as mock_store, \
+             patch("main.excel_export") as mock_excel:
+            mock_store.orders_for_export.return_value = [
+                {"order_no": "A", "status": "approved",
+                 "document_date": "2026-07-01", "lines": []}]
+            mock_excel.build_workbook.return_value = b"data"
+            client.get("/api/export/preview?from_date=2026-07-01&to_date=2026-07-02",
+                       headers={"Authorization": "Bearer test"})
+        kw = mock_store.orders_for_export.call_args.kwargs
+        assert (kw["field"], kw["from_date"], kw["to_date"]) == (
+            "document_date", "2026-07-01", "2026-07-02")
 
     def test_export_date_filter(self, client):
         with patch("main.store") as mock_store, \
@@ -1140,3 +1154,45 @@ class TestQuotaExhausted:
         err = main.QuotaExhaustedError(Exception("insufficient_quota"))
         now = _dt.datetime(2026, 10, 24, 3, 0, tzinfo=_dt.timezone.utc)
         assert main._quota_resume_at(err, now) == now + _dt.timedelta(hours=1)
+
+
+# ---------------------------------------------------------------------------
+# Uploads run in the threadpool (plain def), and still read the whole file
+# ---------------------------------------------------------------------------
+class TestUploadsAreNotAsync:
+    def test_scan_and_queue_are_plain_functions(self):
+        import inspect
+        assert not inspect.iscoroutinefunction(main.scan)
+        assert not inspect.iscoroutinefunction(main.queue)
+        assert not inspect.iscoroutinefunction(main.auth.verify_token)
+
+    def test_queue_reads_each_uploaded_file(self, client):
+        with patch("main.store") as mock_store, \
+             patch("main._optimize_image", side_effect=lambda raw, ct: (raw, ct)):
+            resp = client.post(
+                "/api/queue",
+                files=[("files", ("a.jpg", b"AAAA", "image/jpeg")),
+                       ("files", ("b.jpg", b"BBBBBB", "image/jpeg"))],
+                headers={"Authorization": "Bearer test"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["count"] == 2
+        sent = [c.args[0] for c in mock_store.add_pending.call_args_list]
+        assert sent == [b"AAAA", b"BBBBBB"]
+
+    def test_scan_reads_uploaded_file(self, client):
+        with patch("main.store") as mock_store, \
+             patch("main.extractor") as mock_ext, \
+             patch("main._api_key", return_value="k"), \
+             patch("main._optimize_image", side_effect=lambda raw, ct: (raw, ct)), \
+             patch("main._prepare_images", return_value=(["img"], None)), \
+             patch("main.analytics"):
+            mock_store.get_settings.return_value = {"provider": "gemini", "models": {}}
+            mock_store.find_by_order_no.return_value = None
+            mock_store.add_order.return_value = "new-id"
+            mock_ext.extract.return_value = {"order_no": "X1", "lines": [{}]}
+            resp = client.post(
+                "/api/scan", files={"file": ("a.jpg", b"IMG", "image/jpeg")},
+                headers={"Authorization": "Bearer test"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] == "new-id"
+        assert mock_store.upload_image.call_args.args[0] == b"IMG"

@@ -360,8 +360,11 @@ def _file_queued_scan(data, p, provider, pfid):
     return "success", f"Order {order_no or '-'} · {len(data.get('lines') or [])} รายการ"
 
 
+# Plain defs, not async: reading the image, shrinking it and waiting on the
+# vision model take seconds to a minute, and inside an async def they froze
+# every other request on the same server.  FastAPI runs a def in its threadpool.
 @app.post("/api/scan")
-async def scan(file: UploadFile = File(...), user=Depends(auth.verify_token)):
+def scan(file: UploadFile = File(...), user=Depends(auth.verify_token)):
     _require_factory(user)
     settings = store.get_settings()
     provider = settings["provider"]
@@ -370,7 +373,7 @@ async def scan(file: UploadFile = File(...), user=Depends(auth.verify_token)):
     if not key:
         raise HTTPException(status_code=400, detail=f"ยังไม่ได้ตั้งค่า API key ของ {provider} (ตั้งใน Secret/env)")
 
-    raw = await file.read()
+    raw = file.file.read()
     optimized, opt_ct = _optimize_image(raw, file.content_type)
     try:
         images, ai_bytes = _prepare_images(optimized, opt_ct, file.filename)
@@ -482,12 +485,12 @@ def _auto_orient(raw: bytes, content_type: str) -> tuple[str, bytes]:
 
 
 @app.post("/api/queue")
-async def queue(files: List[UploadFile] = File(...), user=Depends(auth.verify_token)):
+def queue(files: List[UploadFile] = File(...), user=Depends(auth.verify_token)):
     _require_factory(user)
     fid = _fid(user)
     saved = []
     for f in files:
-        raw = await f.read()
+        raw = f.file.read()
         optimized, opt_ct = _optimize_image(raw, f.content_type or "")
         store.add_pending(optimized, opt_ct, f.filename, user["email"],
                           factory_id=fid)
@@ -864,8 +867,8 @@ def order_image(order_id: str, variant: str = "source", page: int = 0,
 
 def _require_perm(perm):
     """Dynamic permission check from Firestore settings."""
-    async def _check(authorization: str = Header(default="")):
-        user = await auth.verify_token(authorization)
+    def _check(authorization: str = Header(default="")):
+        user = auth.verify_token(authorization)
         perms = store.get_permissions().get(user["role"], [])
         if perm not in perms:
             raise HTTPException(status_code=403,
@@ -1105,10 +1108,11 @@ def _export_selection(from_date, to_date, field, status, only_new, export_factor
         fid = export_factory
     else:
         fid = _fid(user)
-    data = store.orders_for_export(factory_id=fid, status=status)
+    field = _export_field(field)
+    data = store.orders_for_export(factory_id=fid, status=status, field=field,
+                                   from_date=from_date, to_date=to_date)
     if only_new:
         data = [o for o in data if not o.get("exported_at")]
-    field = _export_field(field)
     if from_date or to_date:
         datekey = lambda o: _export_day(o, field)  # noqa: E731
         data = [o for o in data if datekey(o)
@@ -1427,6 +1431,7 @@ def update_user(uid: str, body: UserUpdate, user=Depends(admin_only)):
         if body.role not in store.VALID_ROLES:
             raise HTTPException(status_code=400, detail=f"role ต้องเป็น {store.VALID_ROLES}")
         store.update_user_role(uid, body.role)
+        auth.forget_user(uid)
         store.log_activity("change_role", user["email"], user["role"],
                            f"เปลี่ยน role ของ {existing['email']} เป็น {body.role}",
                            factory_id=_fid(user))
@@ -1435,6 +1440,7 @@ def update_user(uid: str, body: UserUpdate, user=Depends(admin_only)):
         if not fac:
             raise HTTPException(status_code=400, detail="ไม่พบ factory")
         store.update_user_factory(uid, body.factory_id, fac["code"], fac["name"])
+        auth.forget_user(uid)
         store.log_activity("change_factory", user["email"], user["role"],
                            f"ย้าย {existing['email']} ไป factory {fac['code']}")
     return store.get_user_doc(uid)
@@ -1454,6 +1460,7 @@ def delete_user(uid: str, user=Depends(admin_only)):
     except Exception:  # noqa: BLE001
         pass
     store.delete_user_doc(uid)
+    auth.forget_user(uid)
     store.log_activity("delete_user", user["email"], user["role"],
                        f"ลบผู้ใช้ {existing['email']}")
     return {"deleted": uid}
