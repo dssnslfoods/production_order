@@ -48,11 +48,9 @@
 ### 4) กรอกค่า deploy
 ```bash
 cd firebase_scanner
-cp config.env.example config.env      # แล้วแก้ค่าในไฟล์
-#  - PROJECT_ID       = project id จากขั้น 1
-#  - ALLOWED_EMAILS   = อีเมลที่อนุญาต (คั่น comma)
-#  - CLAUDE/GEMINI/OPENAI_API_KEY = ใส่เฉพาะที่จะใช้
+cp config.env.example config.env      # ไม่บังคับ: เฉพาะเมื่อ project/service ไม่ใช่ค่าเริ่มต้น
 ```
+API key ไม่อยู่ในไฟล์ใดเลย: เก็บใน Secret Manager และใส่ด้วย `./deploy.sh set-key gemini`
 แก้ `.firebaserc` → ใส่ Project ID แทน `PASTE_YOUR_PROJECT_ID`
 
 ### 5) Login แล้ว deploy
@@ -61,7 +59,9 @@ gcloud auth login
 firebase login
 ./deploy.sh
 ```
-สคริปต์จะ: เปิด API → build+deploy Cloud Run → deploy Hosting + rules
+สคริปต์จะ deploy Cloud Run (`production-order-api`) แล้ว Hosting โดย**ไม่แตะ** env, secret,
+memory, CPU และ timeout ของ service (คงค่าเดิม) และยอม deploy เฉพาะจาก `main` ที่ตรงกับ GitHub
+และไม่มีไฟล์แก้ค้าง ถ้ามีงานค้างให้ใช้ `git worktree add <dir> origin/main` แล้วรัน `<dir>/firebase_scanner/deploy.sh` จากที่นั่น (ลบด้วย `git worktree remove <dir>`)
 เสร็จแล้วเปิด **https://<PROJECT_ID>.web.app** บนมือถือได้เลย
 
 ---
@@ -86,9 +86,18 @@ firebase login
 ---
 
 ## อัปเดตโค้ดภายหลัง
-- แก้ backend → `./deploy.sh` (deploy ใหม่ทั้งหมด) หรือเฉพาะ Cloud Run:
-  `gcloud run deploy scanner-api --source server --region asia-southeast1`
-- แก้หน้าเว็บ → `firebase deploy --only hosting`
+- ทั้งหมด → `./deploy.sh` · เฉพาะ backend → `./deploy.sh api` · เฉพาะหน้าเว็บ → `./deploy.sh web`
+- **ห้าม** ใช้ `--set-env-vars` กับ service นี้: มันเขียนทับ env ทั้งชุด รวมถึง secret
+  (กลายเป็นข้อความธรรมดา) และ `CRON_SECRET` / `SA_EMAIL` ที่ cron กับการดึง Drive ต้องใช้
+- Firestore/Storage rules deploy แยก: `firebase deploy --only firestore:rules,storage`
+
+## API key และ secret
+- เก็บใน Secret Manager: `gemini-api-key`, `cron-secret` (และ `claude-api-key` / `openai-api-key` ถ้าใช้)
+- เปลี่ยน key: `./deploy.sh set-key gemini` (หรือ `claude`, `openai`) → วาง key ตอนถาม (ไม่แสดงบนจอ)
+  สคริปต์จะเพิ่มเวอร์ชันใหม่และให้ Cloud Run ใช้เลขเวอร์ชันนั้นทันที
+- เปลี่ยน `CRON_SECRET`: `./deploy.sh set-key cron` → สุ่มค่าใหม่ และอัปเดต header ของ Cloud Scheduler ให้ตรงกัน
+- ใช้งานได้แล้วค่อยปิดเวอร์ชันเก่า: `gcloud secrets versions disable <เลข> --secret <ชื่อ> --project production-order-3bbf7`
+- key ที่ admin ใส่ในหน้า Settings ของเว็บจะถูกใช้ก่อนค่าใน Secret Manager
 
 ## ปรับแต่ง
 - prompt อ่านฟอร์ม: `server/extractor.py` (`EXTRACTION_PROMPT`)
@@ -97,7 +106,8 @@ firebase login
 
 ## แก้ปัญหาเบื้องต้น
 - **เว็บขึ้นแถบเตือน config**: ยังไม่ได้กรอก `FIREBASE_CONFIG` ใน `public/index.html`
-- **สแกนแล้วขึ้น "ยังไม่ได้ตั้ง API key"**: ใส่คีย์ใน `config.env` แล้ว `./deploy.sh` ใหม่
+- **สแกนแล้วขึ้น "ยังไม่ได้ตั้ง API key"**: ดูว่า provider ในหน้า Settings ตรงกับ key ที่มี
+  แล้วใส่ key ของ provider นั้นด้วย `./deploy.sh set-key <provider>`
 - **login ไม่ได้**: ยังไม่ได้เปิด Email/Password หรือยังไม่ได้สร้าง user ใน Auth
 - **403 ไม่มีสิทธิ์**: อีเมลไม่อยู่ใน `ALLOWED_EMAILS`
-- **ดู log Cloud Run**: `gcloud run services logs read scanner-api --region asia-southeast1`
+- **ดู log Cloud Run**: `gcloud run services logs read production-order-api --region asia-southeast1 --project production-order-3bbf7`

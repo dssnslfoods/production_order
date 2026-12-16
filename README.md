@@ -98,13 +98,12 @@ production_order/
 
 ```bash
 cd firebase_scanner
-cp config.env.example config.env   # Edit with your project values
 gcloud auth login
 firebase login
 ./deploy.sh
 ```
 
-The deploy script enables required APIs, builds and deploys the Cloud Run container, and deploys Firebase Hosting with Firestore/Storage security rules.
+The deploy script deploys the Cloud Run service (`production-order-api`) and Firebase Hosting from a clean `main` that matches GitHub. It never changes the service's env vars, secrets, memory, CPU or timeout. API keys live in Secret Manager; set or rotate them with `./deploy.sh set-key gemini` (or `claude`, `openai`, `cron`).
 
 After deployment, access the application at `https://<PROJECT_ID>.web.app`.
 
@@ -124,9 +123,10 @@ All 192 tests pass, covering API endpoints, data layer logic, extraction pipelin
 
 ### Updating
 
-- **Backend changes**: `gcloud run deploy production-order-api --source server --region asia-southeast1`
-- **Frontend changes**: `firebase deploy --only hosting`
+- **Backend changes**: `./deploy.sh api`
+- **Frontend changes**: `./deploy.sh web`
 - **Full redeploy**: `./deploy.sh`
+- Never pass `--set-env-vars` to this service: it replaces every env var, turning secrets back into plain text and dropping `CRON_SECRET` / `SA_EMAIL`.
 
 ### Customization
 
