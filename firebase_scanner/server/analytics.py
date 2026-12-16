@@ -188,6 +188,19 @@ def dashboard_stats(factory_id=None, now=None):
         return _refresh_stats(key, factory_id, now)
 
 
+def _given(orders):
+    """The orders a calculation was handed — never "every factory" by default.
+
+    These functions used to fall back to load_orders() with no factory, which
+    reads every factory's orders; an endpoint that forgot to pass its own would
+    have shown one factory another's numbers.  Callers load their factory's
+    orders (load_orders(factory_id=...)) and pass them in.
+    """
+    if orders is None:
+        raise ValueError("orders must be passed in, loaded for the caller's factory")
+    return orders
+
+
 def sap_status(orders, approved_by=None):
     """How many approved orders are still waiting to go into SAP.
 
@@ -319,7 +332,7 @@ def run_query(spec, orders=None):
     spec = {metric, group_by, filters:{material, product, status,
             date_from, date_to}, limit}
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, dropped = clean_orders(orders)
     materials, products = catalog(orders)
 
@@ -401,7 +414,7 @@ def run_query(spec, orders=None):
 
 def run_with_comparison(spec, orders=None):
     """Run a spec, plus an optional second period for period-over-period deltas."""
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     main = run_query(spec, orders)
     cmp_range = spec.get("compare_to")
     if not cmp_range:
@@ -452,7 +465,7 @@ def implied_bom(orders=None, min_orders=3):
     trustworthy it is.  Median rather than mean so one fat-fingered quantity
     cannot move the recipe.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, _ = clean_orders(orders)
 
     ratios = {}          # series_no -> item_no -> [ratio, ...]
@@ -609,7 +622,7 @@ def forecast(orders=None, months=1, today=None):
     so a change in the product mix moves the material forecast the way it
     actually would on the factory floor.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, dropped = clean_orders(orders)
     today = today or dt.date.today()
     current_month = _month_key(today.year, today.month)
@@ -772,7 +785,7 @@ def yield_trend(orders=None, today=None):
     than how much to buy, so a product whose recent yield sits below its own
     historical average is flagged rather than left for the reader to spot.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, _ = clean_orders(orders)
     today = today or dt.date.today()
     current_month = _month_key(today.year, today.month)
@@ -823,7 +836,7 @@ def plan_variance(orders=None, today=None, min_orders=5):
     The buffer suggestion is the median over-issue, not the mean: a single
     mis-keyed quantity should not become next month's purchase padding.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, _ = clean_orders(orders)
 
     per = {}
@@ -866,7 +879,7 @@ def workload(orders=None, today=None, recent_days=30):
     Drives data-entry staffing and gives a scan count that a per-scan AI price
     can be applied to — the price itself is the operator's to supply.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     today = today or dt.date.today()
     current_month = _month_key(today.year, today.month)
 
@@ -911,7 +924,7 @@ def weekday_pattern(orders=None):
     of a simple line can be lighter than a smaller day of hand-assembled goods.
     Kilograms are still reported, they just do not decide the ranking.
     """
-    orders = orders if orders is not None else load_orders()
+    orders = _given(orders)
     orders, _ = clean_orders(orders)
 
     counts = {i: 0 for i in range(7)}

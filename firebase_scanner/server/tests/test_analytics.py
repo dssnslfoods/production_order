@@ -9,6 +9,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import analytics
@@ -611,3 +613,14 @@ class TestDashboardStats:
             analytics.invalidate_cache()
             analytics.dashboard_stats(factory_id="f1", now=10)
         assert load.call_count == 1
+
+
+class TestNoSilentAllFactoryRead:
+    """No calculation may fall back to reading every factory's orders."""
+    @pytest.mark.parametrize("fn", ["forecast", "plan_variance", "workload",
+                                    "yield_trend", "weekday_pattern", "implied_bom"])
+    def test_orders_are_required(self, fn):
+        with patch.object(analytics, "load_orders") as lo:
+            with pytest.raises(ValueError):
+                getattr(analytics, fn)()
+        lo.assert_not_called()
