@@ -16,6 +16,7 @@ import datetime as dt
 import difflib
 import re
 import statistics
+import threading
 import time
 import unicodedata
 
@@ -27,7 +28,29 @@ MIN_MONTHS_FOR_TREND = 3
 FORECAST_TREND_WINDOW = 6      # months of history used to fit the trend
 FORECAST_CLAMP = (0.5, 2.0)    # forecast must stay within this band of recent average
 
-_cache = {}                    # factory_id (or "__all__") -> {"at": float, "orders": list}
+_cache = {}                    # factory_id (or "__all__") -> {"at", "orders", "dirty"}
+_cache_guard = threading.Lock()
+_load_locks = {}               # one lock per cache key: a burst of misses reads once
+_generation = [0]              # bumped by every write; see load_orders
+
+# A write marks the cached orders out of date instead of dropping them.  Under
+# four people approving and scanning all day, dropping them meant almost every
+# health/forecast page re-read up to 5000 orders.  An out-of-date entry is still
+# used while it is younger than this, so those pages lag a write by at most
+# WRITE_GRACE seconds and Firestore is read at most once per WRITE_GRACE.
+WRITE_GRACE = 30
+
+
+def _key_lock(locks, key):
+    with _cache_guard:
+        return locks.setdefault(key, threading.Lock())
+
+
+def _fresh(entry, now):
+    if not entry:
+        return False
+    age = now - entry["at"]
+    return age < (WRITE_GRACE if entry.get("dirty") else ORDER_CACHE_TTL)
 
 
 # ---------------------------------------------------------------------------
@@ -38,24 +61,92 @@ def load_orders(force=False, factory_id=None):
 
     Each factory keeps its own entry with its own age; the dashboard, the Q&A
     and the SAP hand-off counter all read through here, so one factory's burst
-    of pages costs a single pass over its orders.
+    of pages costs a single pass over its orders.  Simultaneous misses for the
+    same factory wait for one read instead of each reading everything.
     """
     cache_key = factory_id or "__all__"
-    cached = _cache.get(cache_key)
-    if not force and cached and time.time() - cached["at"] < ORDER_CACHE_TTL:
-        return cached["orders"]
-    data, _ = store.list_orders(limit=5000, factory_id=factory_id)
-    _cache[cache_key] = {"at": time.time(), "orders": data}
-    return data
+    if not force and _fresh(_cache.get(cache_key), time.time()):
+        return _cache[cache_key]["orders"]
+    with _key_lock(_load_locks, cache_key):
+        # Someone else may have loaded it while this request waited.
+        if not force and _fresh(_cache.get(cache_key), time.time()):
+            return _cache[cache_key]["orders"]
+        gen = _generation[0]
+        data, _ = store.list_orders(limit=5000, factory_id=factory_id)
+        # A write that landed while this read was under way may be missing from
+        # it: keep the result, but already marked out of date.
+        _cache[cache_key] = {"at": time.time(), "orders": data,
+                             "dirty": _generation[0] != gen}
+        return data
 
 
-def invalidate_cache():
-    """Drop every factory's entry — a write anywhere can change any of them."""
-    _cache.clear()
+def invalidate_cache(hard=False):
+    """A write happened somewhere: mark every factory's orders out of date.
+
+    hard=True drops them outright, for a change nobody should see the old data
+    after (e.g. a flush of all data).
+    """
+    with _cache_guard:
+        _generation[0] += 1
+        if hard:
+            _cache.clear()
+            return
+        for entry in _cache.values():
+            entry["dirty"] = True
 
 
 DASHBOARD_STATS_TTL = 900      # seconds; see dashboard_stats
+DASHBOARD_STATS_MAX_AGE = 86400  # older than this, wait for a fresh one
 _stats_cache = {}              # factory_id (or "__all__") -> {"at", "stats"}
+_stats_locks = {}
+_stats_refreshing = set()
+
+
+def _compute_stats(factory_id, now):
+    orders = load_orders(factory_id=factory_id)
+    counter = {}
+    for o in orders:
+        by = o.get("scanned_by") or "ระบบ"
+        counter[by] = counter.get(by, 0) + 1
+    top = sorted(counter.items(), key=lambda kv: -kv[1])[:20]
+    return {
+        "uploaders": [{"email": k, "count": v} for k, v in top],
+        "variance": plan_variance([o for o in orders if o.get("status") == "approved"]),
+        "computed_at": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(),
+    }
+
+
+def _refresh_stats(key, factory_id, now):
+    """Compute, keep in memory and in Firestore so other servers reuse it."""
+    stats = _compute_stats(factory_id, now)
+    _stats_cache[key] = {"at": now, "stats": stats}
+    try:
+        store.save_dashboard_stats(key, stats, now)
+    except Exception:  # noqa: BLE001 - only a cache; the page still has its numbers
+        pass
+    return stats
+
+
+def _refresh_in_background(key, factory_id):
+    with _cache_guard:
+        if key in _stats_refreshing:
+            return
+        _stats_refreshing.add(key)
+
+    def run():
+        try:
+            with _key_lock(_stats_locks, key):
+                _refresh_stats(key, factory_id, time.time())
+        except Exception:  # noqa: BLE001 - next visit tries again
+            pass
+        finally:
+            with _cache_guard:
+                _stats_refreshing.discard(key)
+    _spawn(run)
+
+
+def _spawn(fn):
+    threading.Thread(target=fn, daemon=True).start()
 
 
 def dashboard_stats(factory_id=None, now=None):
@@ -67,25 +158,34 @@ def dashboard_stats(factory_id=None, now=None):
     bill.  They are cumulative statistics over thousands of orders, so they are
     recomputed at most every 15 minutes and the page shows when; a write does
     NOT clear this cache, by design.  Every other dashboard number stays live.
+
+    Nobody waits for the recompute: once the numbers are 15 minutes old, the
+    page gets them as they are and one background thread works out new ones.
+    The result is also kept in Firestore, so a server that has just started
+    reads one document instead of every order.  Only when there is nothing at
+    all (or it is a day old) does the request compute, and then only one
+    request per factory does; the others wait for its answer.
     """
     key = factory_id or "__all__"
     now = time.time() if now is None else now
     hit = _stats_cache.get(key)
+    if not hit:
+        try:
+            saved = store.get_dashboard_stats(key)
+        except Exception:  # noqa: BLE001
+            saved = None
+        if saved:
+            hit = _stats_cache[key] = {"at": saved["at"], "stats": saved["stats"]}
     if hit and now - hit["at"] < DASHBOARD_STATS_TTL:
         return hit["stats"]
-    orders = load_orders(factory_id=factory_id)
-    counter = {}
-    for o in orders:
-        by = o.get("scanned_by") or "ระบบ"
-        counter[by] = counter.get(by, 0) + 1
-    top = sorted(counter.items(), key=lambda kv: -kv[1])[:20]
-    stats = {
-        "uploaders": [{"email": k, "count": v} for k, v in top],
-        "variance": plan_variance([o for o in orders if o.get("status") == "approved"]),
-        "computed_at": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(),
-    }
-    _stats_cache[key] = {"at": now, "stats": stats}
-    return stats
+    if hit and now - hit["at"] < DASHBOARD_STATS_MAX_AGE:
+        _refresh_in_background(key, factory_id)
+        return hit["stats"]
+    with _key_lock(_stats_locks, key):
+        hit = _stats_cache.get(key)
+        if hit and now - hit["at"] < DASHBOARD_STATS_TTL:
+            return hit["stats"]
+        return _refresh_stats(key, factory_id, now)
 
 
 def sap_status(orders, approved_by=None):

@@ -553,6 +553,32 @@ def list_runs(limit=20, factory_id=None):
     return out
 
 
+# The dashboard's uploader ranking and variance take every order to work out;
+# the last result is kept here so a freshly started server can show it at once.
+DASH_STATS = "dashboard_stats"
+
+
+def _dash_stats_id(key):
+    # Firestore refuses document ids of the form __x__.
+    return "all_factories" if key in (None, "__all__") else str(key)
+
+
+def get_dashboard_stats(key):
+    """{"at": epoch seconds, "stats": {...}} or None."""
+    doc = db().collection(DASH_STATS).document(_dash_stats_id(key)).get()
+    if not doc.exists:
+        return None
+    row = doc.to_dict() or {}
+    if "stats" not in row or "at" not in row:
+        return None
+    return {"at": float(row["at"]), "stats": row["stats"]}
+
+
+def save_dashboard_stats(key, stats, at):
+    db().collection(DASH_STATS).document(_dash_stats_id(key)).set(
+        {"at": float(at), "stats": stats})
+
+
 def count_orders(factory_id=None):
     q = db().collection(ORDERS)
     if factory_id:
@@ -566,13 +592,15 @@ def count_orders(factory_id=None):
         return sum(1 for _ in q.stream())
 
 
-def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
+def list_orders(limit=100, cursor=None, factory_id=None, statuses=None, keep=None):
     """List orders with cursor-based pagination.
 
     Returns (orders, next_cursor).  Pass next_cursor back as `cursor`
     to fetch the next page.  next_cursor is None when there are no more.
     With `statuses`, other orders are skipped while still filling the page,
     so a run of hidden orders cannot make a page come back empty.
+    `keep(row)` skips further orders in Python the same way, for filters no
+    index covers (not yet sent to SAP, flagged for review).
     """
     def build(filtered):
         q = db().collection(ORDERS)
@@ -588,7 +616,7 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
             snap = db().collection(ORDERS).document(cursor).get()
             if snap.exists:
                 q = q.start_after(snap)
-        if filtered or not statuses:
+        if (filtered or not statuses) and keep is None:
             q = q.limit(limit + 1)
         return q
 
@@ -597,6 +625,8 @@ def list_orders(limit=100, cursor=None, factory_id=None, statuses=None):
         for d in q.stream():
             row = d.to_dict()
             if skip_in_python and row.get("status") not in statuses:
+                continue
+            if keep is not None and not keep(row):
                 continue
             picked.append((d, row))
             if len(picked) > limit:
